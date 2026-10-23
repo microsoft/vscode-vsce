@@ -591,8 +591,38 @@ export async function detectYarn(cwd: string): Promise<boolean> {
 	return false;
 }
 
+/**
+ * Detects whether `cwd` is managed by pnpm, by walking up to the nearest folder that contains
+ * `pnpm-workspace.yaml` or `pnpm-lock.yaml` (workspace members keep both in the workspace root).
+ * The search stops at a folder that has another package manager's lockfile, so an npm or yarn
+ * project nested inside a pnpm repository isn't treated as a pnpm project.
+ */
 export async function detectPnpm(cwd: string): Promise<boolean> {
-	return await exists(path.join(cwd, 'pnpm-lock.yaml'));
+	let directory = path.resolve(cwd);
+
+	while (true) {
+		for (const name of ['pnpm-workspace.yaml', 'pnpm-lock.yaml']) {
+			const file = path.join(directory, name);
+			if (await exists(file)) {
+				if (!process.env['VSCE_TESTS']) {
+					log.info(`Detected ${file}. Using 'pnpm' instead of 'npm' (to override this pass '--no-yarn' on the command line).`);
+				}
+				return true;
+			}
+		}
+
+		for (const name of ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock']) {
+			if (await exists(path.join(directory, name))) {
+				return false;
+			}
+		}
+
+		const parent = path.dirname(directory);
+		if (parent === directory) {
+			return false;
+		}
+		directory = parent;
+	}
 }
 
 export async function getDependencies(

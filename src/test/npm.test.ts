@@ -89,7 +89,8 @@ describe('getInstalledPackageVersion', () => {
 	});
 });
 
-import { findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
+import * as os from 'os';
+import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
 
 interface TestDependency {
 	name?: string;
@@ -290,5 +291,67 @@ describe('pnpm command', () => {
 		const result = await runCommand(command, process.cwd());
 		assert.strictEqual(result.status, 0, result.stderr);
 		assert.match(result.stdout.trim(), /^\d+\.\d+\.\d+/);
+	});
+});
+
+describe('detectPnpm', () => {
+	let root: string;
+
+	beforeEach(async () => {
+		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-detect-pnpm-'));
+	});
+
+	afterEach(async () => {
+		await fs.promises.rm(root, { recursive: true, force: true });
+	});
+
+	async function create(files: string[]): Promise<void> {
+		for (const file of files) {
+			const filePath = path.join(root, file);
+			await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+			await fs.promises.writeFile(filePath, file.endsWith('package.json') ? '{}' : '');
+		}
+	}
+
+	it('detects pnpm-lock.yaml in the current folder', async () => {
+		await create(['ext/package.json', 'ext/pnpm-lock.yaml']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), true);
+	});
+
+	it('detects the workspace root of a workspace member', async () => {
+		await create(['pnpm-workspace.yaml', 'pnpm-lock.yaml', 'extensions/ext/package.json']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'extensions', 'ext')), true);
+	});
+
+	it('detects a workspace root that has no lockfile yet', async () => {
+		await create(['pnpm-workspace.yaml', 'extensions/ext/package.json']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'extensions', 'ext')), true);
+	});
+
+	it('detects a pnpm-lock.yaml in a parent folder', async () => {
+		await create(['pnpm-lock.yaml', 'a/b/ext/package.json']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'a', 'b', 'ext')), true);
+	});
+
+	it('works with relative paths', async () => {
+		await create(['pnpm-workspace.yaml', 'ext/package.json']);
+		assert.strictEqual(await detectPnpm(path.relative(process.cwd(), path.join(root, 'ext'))), true);
+	});
+
+	for (const lockfile of ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock']) {
+		it(`stops at a nearer ${lockfile}`, async () => {
+			await create(['pnpm-workspace.yaml', 'pnpm-lock.yaml', `ext/${lockfile}`, 'ext/package.json']);
+			assert.strictEqual(await detectPnpm(path.join(root, 'ext')), false);
+		});
+	}
+
+	it('prefers pnpm files over other lockfiles in the same folder', async () => {
+		await create(['ext/package-lock.json', 'ext/pnpm-lock.yaml']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), true);
+	});
+
+	it('returns false when there are no pnpm files', async () => {
+		await create(['ext/package.json']);
+		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), false);
 	});
 });
