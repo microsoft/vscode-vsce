@@ -89,7 +89,7 @@ describe('getInstalledPackageVersion', () => {
 	});
 });
 
-import { getPnpmDependencyPaths } from '../npm';
+import { findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
 
 interface TestDependency {
 	name?: string;
@@ -144,5 +144,151 @@ describe('pnpm dependencies', () => {
 
 	it('rejects multiple projects', () => {
 		assert.throws(() => getPnpmDependencyPaths([root({}), root({})]), /Expected pnpm to return one project/);
+	});
+});
+
+describe('pnpm command', () => {
+	const windows = (files: string[], env: NodeJS.ProcessEnv = {}) => ({
+		platform: 'win32' as const,
+		env: { Path: 'C:\\Program Files\\nodejs;C:\\tools', PATHEXT: '.COM;.EXE;.BAT;.CMD', ...env },
+		execPath: 'C:\\Program Files\\nodejs\\node.exe',
+		isExecutable: (file: string) => files.includes(file),
+	});
+	const posix = (files: string[], env: NodeJS.ProcessEnv = {}) => ({
+		platform: 'linux' as const,
+		env: { PATH: '/usr/local/bin:/usr/bin', ...env },
+		execPath: '/usr/local/bin/node',
+		isExecutable: (file: string) => files.includes(file),
+	});
+
+	it('runs pnpm from PATH directly on POSIX', () => {
+		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, posix(['/usr/bin/pnpm'])), {
+			command: '/usr/bin/pnpm',
+			args: pnpmListArgs,
+			shell: false,
+		});
+	});
+
+	it('runs a pnpm.cmd shim through cmd.exe with a quoted command line on Windows', () => {
+		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, windows(['C:\\Program Files\\nodejs\\pnpm.cmd'])), {
+			command: '"C:\\Program Files\\nodejs\\pnpm.cmd" list --prod --json --depth Infinity --filter .',
+			args: [],
+			shell: true,
+		});
+	});
+
+	it('runs a native pnpm.exe directly on Windows', () => {
+		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, windows(['C:\\tools\\pnpm.exe', 'C:\\tools\\pnpm.cmd'])), {
+			command: 'C:\\tools\\pnpm.exe',
+			args: pnpmListArgs,
+			shell: false,
+		});
+	});
+
+	it('follows PATH order and PATHEXT order on Windows', () => {
+		const files = ['C:\\Program Files\\nodejs\\pnpm.cmd', 'C:\\tools\\pnpm.exe'];
+		assert.strictEqual(findExecutable('pnpm', windows(files)), 'C:\\Program Files\\nodejs\\pnpm.cmd');
+		assert.strictEqual(
+			findExecutable('pnpm', windows(['C:\\tools\\pnpm.cmd', 'C:\\tools\\pnpm.exe'])),
+			'C:\\tools\\pnpm.exe'
+		);
+	});
+
+	it('reads PATH case-insensitively, ignores quotes and empty entries, and never uses the bare name on Windows', () => {
+		const context = {
+			...windows(['C:\\my tools\\pnpm.bat']),
+			env: { PATH: ';"C:\\my tools";', PATHEXT: '' },
+		};
+		assert.strictEqual(findExecutable('pnpm', context), 'C:\\my tools\\pnpm.bat');
+		assert.strictEqual(findExecutable('pnpm', windows(['C:\\tools\\pnpm'])), undefined);
+	});
+
+	it('uses the pnpm that started the process (npm_execpath) with the current Node.js', () => {
+		const context = posix(['/usr/bin/pnpm'], { npm_execpath: '/opt/pnpm/bin/pnpm.cjs' });
+		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, context), {
+			command: '/usr/local/bin/node',
+			args: ['/opt/pnpm/bin/pnpm.cjs', ...pnpmListArgs],
+			shell: false,
+			env: { ELECTRON_RUN_AS_NODE: '1' },
+		});
+	});
+
+	it('uses a native pnpm from npm_execpath on Windows', () => {
+		const context = windows([], { npm_execpath: 'C:\\pnpm\\pnpm.exe' });
+		assert.deepStrictEqual(getPnpmCommand(['--version'], context), {
+			command: 'C:\\pnpm\\pnpm.exe',
+			args: ['--version'],
+			shell: false,
+		});
+	});
+
+	it('ignores an extensionless npm_execpath on Windows', () => {
+		const context = windows(['C:\\tools\\pnpm.cmd'], { npm_execpath: 'C:\\tools\\pnpm' });
+		assert.strictEqual(getPnpmCommand(pnpmListArgs, context)?.command, '"C:\\tools\\pnpm.cmd" list --prod --json --depth Infinity --filter .');
+	});
+
+	it('ignores npm_execpath when it is not pnpm', () => {
+		const context = posix(['/usr/bin/pnpm'], { npm_execpath: '/usr/lib/node_modules/npm/bin/npm-cli.js' });
+		assert.strictEqual(getPnpmCommand(pnpmListArgs, context)?.command, '/usr/bin/pnpm');
+	});
+
+	it('falls back to corepack.cmd without a download prompt on Windows', () => {
+		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, windows(['C:\\Program Files\\nodejs\\corepack.cmd'])), {
+			command: '"C:\\Program Files\\nodejs\\corepack.cmd" pnpm list --prod --json --depth Infinity --filter .',
+			args: [],
+			shell: true,
+			env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
+		});
+	});
+
+	it('falls back to corepack on POSIX', () => {
+		assert.deepStrictEqual(getPnpmCommand(['--version'], posix(['/usr/bin/corepack'])), {
+			command: '/usr/bin/corepack',
+			args: ['pnpm', '--version'],
+			shell: false,
+			env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
+		});
+	});
+
+	it('returns undefined when neither pnpm nor corepack is found', () => {
+		assert.strictEqual(getPnpmCommand(pnpmListArgs, windows([])), undefined);
+		assert.strictEqual(getPnpmCommand(pnpmListArgs, posix([])), undefined);
+	});
+
+	it('quotes cmd.exe arguments only when needed and rejects unsafe characters', () => {
+		assert.strictEqual(quoteWindowsShellArgument('--filter'), '--filter');
+		assert.strictEqual(quoteWindowsShellArgument('.'), '.');
+		assert.strictEqual(quoteWindowsShellArgument('a b'), '"a b"');
+		assert.strictEqual(quoteWindowsShellArgument('a&b'), '"a&b"');
+		assert.strictEqual(quoteWindowsShellArgument('a', true), '"a"');
+		assert.throws(() => quoteWindowsShellArgument('%PATH%'), /Unsupported character/);
+		assert.throws(() => quoteWindowsShellArgument('a"b'), /Unsupported character/);
+	});
+
+	it('runs .bat files through cmd.exe and leaves POSIX scripts alone', () => {
+		assert.deepStrictEqual(toSpawnCommand('C:\\x\\pnpm.bat', ['a b'], { platform: 'win32' }), {
+			command: '"C:\\x\\pnpm.bat" "a b"',
+			args: [],
+			shell: true,
+		});
+		assert.deepStrictEqual(toSpawnCommand('/x/pnpm.cmd', ['a b'], { platform: 'darwin' }), {
+			command: '/x/pnpm.cmd',
+			args: ['a b'],
+			shell: false,
+		});
+	});
+
+	it('runs the pnpm found on this machine', async function () {
+		const command = getPnpmCommand(['--version']);
+		if (!command) {
+			if (process.env['VSCE_TEST_REQUIRE_PNPM']) {
+				assert.fail('pnpm was not found');
+			}
+			this.skip();
+		}
+
+		const result = await runCommand(command, process.cwd());
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.match(result.stdout.trim(), /^\d+\.\d+\.\d+/);
 	});
 });
