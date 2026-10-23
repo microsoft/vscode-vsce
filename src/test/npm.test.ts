@@ -1,6 +1,5 @@
 import * as assert from 'assert';
 import * as fs from 'fs';
-import * as path from 'path';
 import { tmpdir } from 'os';
 import { getInstalledPackageVersion } from '../npm';
 
@@ -90,6 +89,8 @@ describe('getInstalledPackageVersion', () => {
 });
 
 import * as os from 'os';
+import * as path from 'path';
+import { listFileEntries } from '../package';
 import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
 
 interface TestDependency {
@@ -407,6 +408,114 @@ describe('pnpm dependencies', () => {
 	});
 });
 
+describe('pnpm list fixtures', () => {
+	// Captured with src/test/fixtures/pnpm/capture.sh from pnpm 11.28.8 and 12.15.0.
+	const read = (version: string, name: string): TestDependency[] =>
+		JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'pnpm', version, `${name}.json`), 'utf8'));
+	const noWarnings = (message: string) => assert.fail(message);
+
+	// Where each package goes in the extension, and which version. This is the tree npm installs for
+	// the same extension, except for `ms`: npm links `file:` dependencies and doesn't install their
+	// dependencies, so npm-based packaging would miss it.
+	const extension: [string, string | undefined][] = [
+		['', undefined],
+		['node_modules/@vscode/l10n', '0.0.18'],
+		['node_modules/chalk', '4.1.2'],
+		['node_modules/es5-ext', '0.10.64'],
+		['node_modules/lib', undefined],
+		['node_modules/strip-ansi', '7.1.0'],
+		['node_modules/wrap-ansi', '7.0.0'],
+		['node_modules/ansi-styles', '4.3.0'],
+		['node_modules/supports-color', '7.2.0'],
+		['node_modules/es6-iterator', '2.0.3'],
+		['node_modules/es6-symbol', '3.1.4'],
+		['node_modules/esniff', '2.0.1'],
+		['node_modules/next-tick', '1.1.0'],
+		['node_modules/ms', '2.1.3'],
+		['node_modules/ansi-regex', '6.4.0'],
+		['node_modules/string-width', '4.2.3'],
+		['node_modules/wrap-ansi/node_modules/strip-ansi', '6.0.1'],
+		['node_modules/color-convert', '2.0.1'],
+		['node_modules/has-flag', '4.0.0'],
+		['node_modules/d', '1.0.2'],
+		['node_modules/ext', '1.7.0'],
+		['node_modules/event-emitter', '0.3.5'],
+		['node_modules/type', '2.7.3'],
+		['node_modules/emoji-regex', '8.0.0'],
+		['node_modules/is-fullwidth-code-point', '3.0.0'],
+		['node_modules/string-width/node_modules/strip-ansi', '6.0.1'],
+		['node_modules/wrap-ansi/node_modules/ansi-regex', '5.0.1'],
+		['node_modules/color-name', '1.1.4'],
+		['node_modules/string-width/node_modules/ansi-regex', '5.0.1'],
+	];
+
+	function withVersions(fixture: TestDependency[], result: { localPath: string; path: string }[]) {
+		const versions = new Map<string, string>();
+		const collect = (dependency: TestDependency) => {
+			for (const child of Object.values(dependency.dependencies ?? {})) {
+				if (!/^(link|file):/.test(child.version!)) {
+					versions.set(child.path, child.version!);
+				}
+				collect(child);
+			}
+		};
+		collect(fixture[0]);
+		return result.map(({ path, localPath }): [string, string | undefined] => [path, versions.get(localPath)]);
+	}
+
+	for (const version of ['11', '12']) {
+		describe(`pnpm ${version}`, () => {
+			for (const layout of ['workspace-hoisted', 'workspace-isolated', 'standalone-hoisted', 'standalone-isolated']) {
+				it(`places the dependencies of a project like npm (${layout})`, () => {
+					const fixture = read(version, layout);
+					const result = getPnpmDependencyPaths(fixture, undefined, noWarnings);
+
+					assert.deepStrictEqual(withVersions(fixture, result), extension);
+					assert.strictEqual(result[0].localPath, fixture[0].path);
+					const lib = result.find(({ path }) => path === 'node_modules/lib')!.localPath;
+					assert.ok(layout.startsWith('workspace') ? lib.endsWith(`/${layout}/lib`) : lib.endsWith('/node_modules/lib'), lib);
+				});
+			}
+
+			for (const fixture of ['standalone-no-dependencies', 'workspace-hoisted-no-dependencies', 'workspace-isolated-no-dependencies']) {
+				it(`supports a project without dependencies (${fixture})`, () => {
+					const [root] = read(version, fixture);
+					assert.deepStrictEqual(getPnpmDependencyPaths([root], undefined, noWarnings), [{ localPath: root.path, path: '' }]);
+				});
+			}
+
+			it('selects packaged dependencies', () => {
+				const fixture = read(version, 'packaged-dependencies');
+
+				// The fixture's manifest has `"vsce": { "dependencyEntryPoints": ["which"] }`.
+				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, ['which'], noWarnings)), [
+					['', undefined],
+					['node_modules/which', '1.3.1'],
+					['node_modules/isexe', '2.0.0'],
+				]);
+				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, ['isexe'], noWarnings)), [
+					['', undefined],
+					['node_modules/isexe', '1.0.0'],
+				]);
+				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, undefined, noWarnings)), [
+					['', undefined],
+					['node_modules/isexe', '1.0.0'],
+					['node_modules/which', '1.3.1'],
+					['node_modules/which/node_modules/isexe', '2.0.0'],
+				]);
+				assert.throws(() => getPnpmDependencyPaths(fixture, ['missing']), /Could not find dependency: missing/);
+			});
+		});
+	}
+
+	it('gives the same result for pnpm 11 and pnpm 12', () => {
+		for (const name of fs.readdirSync(path.join(__dirname, 'fixtures', 'pnpm', '11'))) {
+			const fixture = name.replace(/\.json$/, '');
+			assert.deepStrictEqual(getPnpmDependencyPaths(read('12', fixture)), getPnpmDependencyPaths(read('11', fixture)), fixture);
+		}
+	});
+});
+
 describe('pnpm command', () => {
 	const windows = (files: string[], env: NodeJS.ProcessEnv = {}) => ({
 		platform: 'win32' as const,
@@ -613,4 +722,85 @@ describe('detectPnpm', () => {
 		await create(['ext/package.json']);
 		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), false);
 	});
+});
+
+describe('pnpm packaging', function () {
+	this.timeout(120000);
+	let root: string;
+
+	beforeEach(async function () {
+		if (!getPnpmCommand(['--version'])) {
+			if (process.env['VSCE_TEST_REQUIRE_PNPM']) {
+				assert.fail('pnpm was not found');
+			}
+			this.skip();
+		}
+		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-pnpm-'));
+	});
+
+	afterEach(async () => {
+		if (root) {
+			await fs.promises.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	async function write(files: Record<string, unknown>): Promise<void> {
+		for (const [file, content] of Object.entries(files)) {
+			const filePath = path.join(root, file);
+			await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+			await fs.promises.writeFile(filePath, typeof content === 'string' ? content : JSON.stringify(content));
+		}
+	}
+
+	for (const nodeLinker of ['hoisted', 'isolated']) {
+		it(`lists the files of a workspace member with real pnpm (${nodeLinker})`, async () => {
+			// Only workspace packages, so the install works offline. `shared` closes a cycle.
+			const member = (name: string, dependencies: string[]) => ({
+				[`${name}/package.json`]: {
+					name,
+					version: '1.0.0',
+					dependencies: Object.fromEntries(dependencies.map(dependency => [dependency, 'workspace:*'])),
+				},
+				[`${name}/index.js`]: '',
+			});
+			await write({
+				'pnpm-workspace.yaml': `packages:\n  - '*'\nnodeLinker: ${nodeLinker}\n`,
+				'ext/package.json': {
+					name: 'ext',
+					publisher: 'test',
+					version: '1.0.0',
+					engines: { vscode: '*' },
+					dependencies: { a: 'workspace:*', b: 'workspace:*' },
+				},
+				'ext/index.js': '',
+				...member('a', ['shared']),
+				...member('b', ['shared']),
+				...member('shared', ['a']),
+			});
+
+			const install = getPnpmCommand(['install', '--offline', `--config.store-dir=${path.join(root, 'store')}`])!;
+			const result = await runCommand(install, root);
+			assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+
+			const cwd = path.join(root, 'ext');
+			const realRoot = fs.realpathSync(root);
+			const describe = (files: { path: string; localPath: string }[]) =>
+				files
+					.map(file => `${file.path} <- ${path.relative(realRoot, fs.realpathSync(file.localPath)).replace(/\\/g, '/')}`)
+					.sort();
+			const expected = [
+				'index.js <- ext/index.js',
+				'node_modules/a/index.js <- a/index.js',
+				'node_modules/a/package.json <- a/package.json',
+				'node_modules/b/index.js <- b/index.js',
+				'node_modules/b/package.json <- b/package.json',
+				'node_modules/shared/index.js <- shared/index.js',
+				'node_modules/shared/package.json <- shared/package.json',
+				'package.json <- ext/package.json',
+			];
+
+			assert.deepStrictEqual(describe(await listFileEntries({ cwd, usePnpm: true })), expected);
+			assert.deepStrictEqual(describe(await listFileEntries({ cwd })), expected, 'detects pnpm from the workspace root');
+		});
+	}
 });

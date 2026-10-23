@@ -424,8 +424,10 @@ export function getPnpmDependencyPaths(
 	const packages = new Map<string, PnpmPackage>();
 	const getId = (name: string, dependency: PnpmDependency) =>
 		dependency.path === root.path ? rootPackageId : getPnpmPackageId(name, dependency);
+	// Sorted, because pnpm 11 doesn't sort dependencies and a package can be in several folders.
 	const collect = (dependency: PnpmDependency, pnpmPackage: PnpmPackage) => {
-		for (const [childName, child] of Object.entries(dependency.dependencies ?? {})) {
+		const children = Object.entries(dependency.dependencies ?? {}).sort(([a], [b]) => compareNames(a, b));
+		for (const [childName, child] of children) {
 			const childId = getId(childName, child);
 			if (!pnpmPackage.dependencies.has(childName)) {
 				pnpmPackage.dependencies.set(childName, childId);
