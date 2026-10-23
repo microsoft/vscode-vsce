@@ -95,48 +95,226 @@ import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnp
 interface TestDependency {
 	name?: string;
 	from?: string;
+	version?: string;
 	path: string;
+	deduped?: boolean;
 	dependencies?: Record<string, TestDependency>;
 }
 
 describe('pnpm dependencies', () => {
 	const root = (dependencies: Record<string, TestDependency>): TestDependency => ({
 		name: 'extension',
+		version: '1.0.0',
 		path: '/extension',
 		dependencies,
 	});
+	const dep = (id: string, dependencies?: Record<string, TestDependency>): TestDependency => {
+		const [name, version] = id.split('@');
+		return { from: name, version, path: `/store/${id}`, dependencies };
+	};
+	const deduped = (id: string): TestDependency => ({ ...dep(id), deduped: true });
+	const paths = (result: { localPath: string; path: string }[]) =>
+		result.map(({ localPath, path }) => `${path || '.'} <- ${localPath}`);
+	const noWarnings = (message: string) => assert.fail(message);
 
-	it('collects the full production dependency closure', () => {
-		const shared = { from: 'shared', path: '/store/shared' };
-		const result = getPnpmDependencyPaths([root({
-			first: { from: 'first', path: '/store/first', dependencies: { shared } },
-			second: { from: 'second', path: '/store/second', dependencies: { shared } },
-		})]);
+	it('places a shared dependency once, at the top', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ first: dep('first@1', { shared: dep('shared@1') }), second: dep('second@1', { shared: deduped('shared@1') }) })],
+			undefined,
+			noWarnings
+		);
 
 		assert.deepStrictEqual(result, [
 			{ localPath: '/extension', path: '' },
-			{ localPath: '/store/first', path: 'node_modules/first' },
-			{ localPath: '/store/shared', path: 'node_modules/first/node_modules/shared' },
-			{ localPath: '/store/second', path: 'node_modules/second' },
-			{ localPath: '/store/shared', path: 'node_modules/second/node_modules/shared' },
+			{ localPath: '/store/first@1', path: 'node_modules/first' },
+			{ localPath: '/store/second@1', path: 'node_modules/second' },
+			{ localPath: '/store/shared@1', path: 'node_modules/shared' },
 		]);
 	});
 
+	it('nests a dependency only when another version is in the way', () => {
+		const result = getPnpmDependencyPaths(
+			[
+				root({
+					a: dep('a@1', { c: dep('c@1', { d: dep('d@1') }) }),
+					b: dep('b@1', { c: dep('c@1', { d: deduped('d@1') }) }),
+					c: dep('c@2', { d: dep('d@2') }),
+				}),
+			],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@1',
+			'node_modules/c <- /store/c@2',
+			'node_modules/a/node_modules/c <- /store/c@1',
+			'node_modules/b/node_modules/c <- /store/c@1',
+			'node_modules/d <- /store/d@2',
+			'node_modules/a/node_modules/d <- /store/d@1',
+			'node_modules/b/node_modules/d <- /store/d@1',
+		]);
+	});
+
+	it('uses the dependencies of deduped packages from their first occurrence', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ a: dep('a@1', { shared: deduped('shared@1') }), b: dep('b@1', { shared: dep('shared@1', { leaf: dep('leaf@1') }) }) })],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@1',
+			'node_modules/shared <- /store/shared@1',
+			'node_modules/leaf <- /store/leaf@1',
+		]);
+	});
+
+	it('terminates on dependency cycles', () => {
+		// pnpm prints the package that closes a cycle without its dependencies.
+		const result = getPnpmDependencyPaths(
+			[root({ a: dep('a@1', { b: dep('b@1', { a: dep('a@1'), c: dep('c@1', { b: dep('b@1') }) }) }) })],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@1',
+			'node_modules/c <- /store/c@1',
+		]);
+	});
+
+	it('terminates on a dependency cycle through another version', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ a: dep('a@2', { b: dep('b@1', { a: dep('a@1', { b: deduped('b@1') }) }) }) })],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@2',
+			'node_modules/b <- /store/b@1',
+			'node_modules/b/node_modules/a <- /store/a@1',
+		]);
+	});
+
+	it('stops nesting and warns when versions alternate in a cycle', () => {
+		const warnings: string[] = [];
+		const result = getPnpmDependencyPaths(
+			[
+				root({
+					a: dep('a@1', { b: dep('b@1', { a: dep('a@2', { b: dep('b@2', { a: deduped('a@1') }) }) }) }),
+					b: deduped('b@2'),
+				}),
+			],
+			undefined,
+			message => warnings.push(message)
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@2',
+			'node_modules/a/node_modules/b <- /store/b@1',
+			'node_modules/a/node_modules/a <- /store/a@2',
+			'node_modules/a/node_modules/a/node_modules/b <- /store/b@2',
+		]);
+		assert.deepStrictEqual(warnings, [
+			'Could not place a (a@1) in node_modules for node_modules/a/node_modules/a/node_modules/b.',
+		]);
+	});
+
+	it('does not hide a version that an already placed package resolves', () => {
+		const result = getPnpmDependencyPaths(
+			[
+				root({
+					a: dep('a@1', { b: dep('b@1', { n: dep('n@1'), p: dep('p@1', { n: dep('n@2') }) }) }),
+					b: dep('b@2'),
+					n: deduped('n@1'),
+					p: dep('p@2'),
+				}),
+			],
+			undefined,
+			noWarnings
+		);
+
+		// n@2 can't go to node_modules/a/node_modules/n, because b@1 there resolves n@1 from the top.
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@2',
+			'node_modules/n <- /store/n@1',
+			'node_modules/p <- /store/p@2',
+			'node_modules/a/node_modules/b <- /store/b@1',
+			'node_modules/a/node_modules/p <- /store/p@1',
+			'node_modules/a/node_modules/p/node_modules/n <- /store/n@2',
+		]);
+	});
+
+	it('places aliased dependencies under their alias', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ alias: { ...dep('real@1'), from: 'real' }, real: dep('real@2') })],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/alias <- /store/real@1',
+			'node_modules/real <- /store/real@2',
+		]);
+	});
+
+	it('identifies local packages by folder and skips references to the extension itself', () => {
+		const result = getPnpmDependencyPaths(
+			[
+				root({
+					lib: {
+						from: 'lib',
+						version: 'link:../lib',
+						path: '/lib',
+						dependencies: { extension: { from: 'extension', version: 'link:../extension', path: '/extension' } },
+					},
+				}),
+			],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), ['. <- /extension', 'node_modules/lib <- /lib']);
+	});
+
 	it('collects selected dependency closures', () => {
-		const result = getPnpmDependencyPaths([root({
-			first: { from: 'first', path: '/store/first', dependencies: { child: { from: 'child', path: '/store/child' } } },
-			second: { from: 'second', path: '/store/second' },
-		})], ['first']);
+		const result = getPnpmDependencyPaths(
+			[root({ first: dep('first@1', { child: dep('child@1') }), second: dep('second@1') })],
+			['first'],
+			noWarnings
+		);
 
 		assert.deepStrictEqual(result, [
 			{ localPath: '/extension', path: '' },
-			{ localPath: '/store/first', path: 'node_modules/first' },
-			{ localPath: '/store/child', path: 'node_modules/first/node_modules/child' },
+			{ localPath: '/store/first@1', path: 'node_modules/first' },
+			{ localPath: '/store/child@1', path: 'node_modules/child' },
 		]);
 	});
 
 	it('supports an empty selected dependency list', () => {
-		assert.deepStrictEqual(getPnpmDependencyPaths([root({ first: { path: '/store/first' } })], []), [{ localPath: '/extension', path: '' }]);
+		assert.deepStrictEqual(getPnpmDependencyPaths([root({ first: dep('first@1') })], []), [
+			{ localPath: '/extension', path: '' },
+		]);
+	});
+
+	it('supports a project without dependencies', () => {
+		assert.deepStrictEqual(getPnpmDependencyPaths([{ name: 'extension', path: '/extension' }]), [
+			{ localPath: '/extension', path: '' },
+		]);
 	});
 
 	it('rejects missing selected dependencies', () => {
@@ -145,6 +323,87 @@ describe('pnpm dependencies', () => {
 
 	it('rejects multiple projects', () => {
 		assert.throws(() => getPnpmDependencyPaths([root({}), root({})]), /Expected pnpm to return one project/);
+	});
+
+	it('resolves every dependency to the right version in random dependency graphs', () => {
+		let seed = 42;
+		const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+		const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+		let runsWithWarnings = 0;
+
+		for (let run = 0; run < 500; run++) {
+			// A dense random graph: every name@version depends on random versions of other names, with many cycles.
+			const graph = new Map<string, Map<string, string>>();
+			for (const name of names) {
+				for (let version = 1; version <= 3; version++) {
+					const dependencies = new Map<string, string>();
+					for (const other of names) {
+						if (other !== name && random() < 0.25) {
+							dependencies.set(other, `${other}@${1 + Math.floor(random() * 3)}`);
+						}
+					}
+					graph.set(`${name}@${version}`, dependencies);
+				}
+			}
+			const rootDependencies = new Map<string, string>();
+			for (const name of names) {
+				if (random() < 0.4) {
+					rootDependencies.set(name, `${name}@${1 + Math.floor(random() * 3)}`);
+				}
+			}
+
+			// Print it like pnpm: dependencies once per package, cycles cut.
+			const printed = new Set<string>();
+			const print = (dependencies: Map<string, string>, ancestors: string[]): Record<string, TestDependency> => {
+				const result: Record<string, TestDependency> = {};
+				for (const [name, id] of [...dependencies].sort()) {
+					if (ancestors.includes(id)) {
+						result[name] = dep(id);
+					} else if (printed.has(id)) {
+						result[name] = deduped(id);
+					} else {
+						printed.add(id);
+						result[name] = dep(id, print(graph.get(id)!, [...ancestors, id]));
+					}
+				}
+				return result;
+			};
+
+			// Warnings name the dependencies that can't be resolved, as `npm ls` would report them invalid.
+			const unresolved = new Set<string>();
+			const result = getPnpmDependencyPaths([root(print(rootDependencies, []))], undefined, message => {
+				const [, name, location] = /^Could not place (\S+) \(.*\) in node_modules for (.*)\.$/.exec(message)!;
+				unresolved.add(`${location} ${name}`);
+			});
+			if (unresolved.size > 0) {
+				runsWithWarnings++;
+			}
+
+			const placed = new Map(result.map(({ path, localPath }) => [path, localPath]));
+			assert.strictEqual(placed.size, result.length, 'every folder is used once');
+
+			const check = (location: string, dependencies: Map<string, string>) => {
+				for (const [name, id] of dependencies) {
+					if (unresolved.has(`${location || 'the extension'} ${name}`)) {
+						continue;
+					}
+					let found: string | undefined;
+					for (let level = location; found === undefined; level = level.replace(/\/?node_modules\/[^/]+$/, '')) {
+						found = placed.get(level ? `${level}/node_modules/${name}` : `node_modules/${name}`);
+						if (!level) {
+							break;
+						}
+					}
+					assert.strictEqual(found, `/store/${id}`, `run ${run}: ${name} from ${location || '.'}`);
+				}
+			};
+			check('', rootDependencies);
+			for (const { path, localPath } of result.slice(1)) {
+				check(path, graph.get(localPath.slice('/store/'.length))!);
+			}
+		}
+
+		assert.ok(runsWithWarnings < 250, `${runsWithWarnings} runs had cycles through alternating versions`);
 	});
 });
 

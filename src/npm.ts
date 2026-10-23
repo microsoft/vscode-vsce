@@ -340,10 +340,17 @@ async function getYarnDependencies(cwd: string, packagedDependencies?: string[])
 	return [...result];
 }
 
+/**
+ * A dependency in the output of `pnpm list --json`. pnpm prints the dependencies of a package
+ * only once: later occurrences have `deduped: true` and no `dependencies`, and a package that
+ * closes a dependency cycle is printed without `dependencies`.
+ */
 export interface PnpmDependency {
 	name?: string;
 	from?: string;
+	version?: string;
 	path: string;
+	deduped?: boolean;
 	dependencies?: Record<string, PnpmDependency>;
 }
 
@@ -352,42 +359,170 @@ export interface DependencyPath {
 	path: string;
 }
 
-export function getPnpmDependencyPaths(roots: PnpmDependency[], packagedDependencies?: string[]): DependencyPath[] {
+interface PnpmPackage {
+	readonly localPath: string;
+	readonly dependencies: Map<string, string>;
+}
+
+interface PlacedPackage {
+	readonly id: string;
+	readonly location: string;
+	readonly parent: PlacedPackage | undefined;
+	readonly depth: number;
+	readonly children: Map<string, PlacedPackage>;
+}
+
+interface ResolvedDependency {
+	readonly from: PlacedPackage;
+	readonly target: PlacedPackage;
+}
+
+const rootPackageId = '\0root';
+
+function getPnpmPackageId(name: string, dependency: PnpmDependency): string {
+	const version = dependency.version ?? '';
+	// Local packages (workspace members, `file:` and `link:` dependencies) are identified by folder.
+	return !version || /^(link|file):/.test(version) ? dependency.path : `${dependency.from ?? name}@${version}`;
+}
+
+function compareNames(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isAncestorOrSelf(ancestor: PlacedPackage, node: PlacedPackage): boolean {
+	for (let current: PlacedPackage | undefined = node; current; current = current.parent) {
+		if (current === ancestor) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Maps the output of `pnpm list --prod --json --depth Infinity --filter .` to the folders of an
+ * npm-like `node_modules` tree inside the package. `localPath` is where a package is on disk
+ * (pnpm's store, a hoisted `node_modules` folder, or a workspace member) and `path` is where it
+ * goes in the package.
+ *
+ * Like npm, each package is placed in the highest `node_modules` folder where Node.js resolves
+ * it for every package that depends on it, and is only nested when another version of it is
+ * already in the way. Packages are identified by name and version, so dependency cycles and
+ * packages that pnpm lists more than once are placed once per folder.
+ */
+export function getPnpmDependencyPaths(
+	roots: PnpmDependency[],
+	packagedDependencies?: string[],
+	warn: (message: string) => void = message => log.warn(message)
+): DependencyPath[] {
 	if (roots.length !== 1) {
 		throw new Error(`Expected pnpm to return one project, received ${roots.length}.`);
 	}
 
 	const root = roots[0];
-	const result: DependencyPath[] = [{ localPath: root.path, path: '' }];
-	const seen = new Set<string>();
-	const visit = (name: string, dependency: PnpmDependency, destination: string): void => {
-		const dependencyPath = path.posix.join(destination, 'node_modules', name);
-		const key = `${dependency.path}\0${dependencyPath}`;
-		if (seen.has(key)) {
-			return;
-		}
-		seen.add(key);
-		result.push({ localPath: dependency.path, path: dependencyPath });
+
+	// Merge every occurrence of a package, so deduped and cycle-closing entries get their dependencies.
+	const packages = new Map<string, PnpmPackage>();
+	const getId = (name: string, dependency: PnpmDependency) =>
+		dependency.path === root.path ? rootPackageId : getPnpmPackageId(name, dependency);
+	const collect = (dependency: PnpmDependency, pnpmPackage: PnpmPackage) => {
 		for (const [childName, child] of Object.entries(dependency.dependencies ?? {})) {
-			visit(childName, child, dependencyPath);
+			const childId = getId(childName, child);
+			if (!pnpmPackage.dependencies.has(childName)) {
+				pnpmPackage.dependencies.set(childName, childId);
+			}
+			if (childId === rootPackageId) {
+				continue;
+			}
+			let childPackage = packages.get(childId);
+			if (!childPackage) {
+				childPackage = { localPath: child.path, dependencies: new Map() };
+				packages.set(childId, childPackage);
+			}
+			collect(child, childPackage);
 		}
 	};
+	const rootPackage: PnpmPackage = { localPath: root.path, dependencies: new Map() };
+	collect(root, rootPackage);
 
+	let rootDependencies = rootPackage.dependencies;
 	if (packagedDependencies) {
+		rootDependencies = new Map();
 		for (const name of packagedDependencies) {
-			const dependency = root.dependencies?.[name];
-			if (!dependency) {
+			const id = rootPackage.dependencies.get(name);
+			if (!id) {
 				throw new Error(`Could not find dependency: ${name}`);
 			}
-			visit(name, dependency, '');
-		}
-	} else {
-		for (const [name, dependency] of Object.entries(root.dependencies ?? {})) {
-			visit(name, dependency, '');
+			rootDependencies.set(name, id);
 		}
 	}
 
-	return [...result];
+	// Place packages breadth-first, as npm does.
+	const result: DependencyPath[] = [{ localPath: root.path, path: '' }];
+	const rootNode: PlacedPackage = { id: rootPackageId, location: '', parent: undefined, depth: 0, children: new Map() };
+	const resolved = new Map<string, ResolvedDependency[]>();
+	const queue: [PlacedPackage, Map<string, string>][] = [[rootNode, rootDependencies]];
+
+	const canPlace = (name: string, id: string, level: PlacedPackage) =>
+		// Placing the package here must not hide another version from a package that already uses it.
+		(resolved.get(name) ?? []).every(
+			({ from, target }) => target.id === id || target.parent!.depth >= level.depth || !isAncestorOrSelf(level, from)
+		);
+
+	for (let index = 0; index < queue.length; index++) {
+		const [node, dependencies] = queue[index];
+
+		for (const name of [...dependencies.keys()].sort(compareNames)) {
+			const id = dependencies.get(name)!;
+			if (id === rootPackageId) {
+				continue;
+			}
+
+			// Resolve `name` from this folder the way Node.js does.
+			let found: PlacedPackage | undefined;
+			for (let level: PlacedPackage | undefined = node; level && !found; level = level.parent) {
+				found = level.children.get(name);
+			}
+
+			if (found?.id === id) {
+				resolved.get(name)!.push({ from: node, target: found });
+				continue;
+			}
+
+			// Candidate folders, from the highest one below the conflicting version down to this one.
+			const levels: PlacedPackage[] = [];
+			for (let level: PlacedPackage | undefined = node; level && level !== found?.parent; level = level.parent) {
+				levels.unshift(level);
+			}
+
+			const level = levels.find(level => canPlace(name, id, level));
+			let ancestor: PlacedPackage | undefined = level;
+			while (ancestor && ancestor.id !== id) {
+				ancestor = ancestor.parent;
+			}
+			if (!level || ancestor) {
+				// Only possible in cycles where versions alternate; nesting further would never end.
+				warn(`Could not place ${name} (${id}) in node_modules for ${node.location || 'the extension'}.`);
+				continue;
+			}
+
+			const placed: PlacedPackage = {
+				id,
+				location: path.posix.join(level.location, 'node_modules', name),
+				parent: level,
+				depth: level.depth + 1,
+				children: new Map(),
+			};
+			level.children.set(name, placed);
+			if (!resolved.has(name)) {
+				resolved.set(name, []);
+			}
+			resolved.get(name)!.push({ from: node, target: placed });
+			result.push({ localPath: packages.get(id)!.localPath, path: placed.location });
+			queue.push([placed, packages.get(id)!.dependencies]);
+		}
+	}
+
+	return result;
 }
 
 /**
@@ -574,7 +709,9 @@ export async function getPnpmDependencies(cwd: string, packagedDependencies?: st
 	if (result.status !== 0) {
 		throw new Error(`'pnpm ${pnpmListArgs.join(' ')}' failed with exit code ${result.status}: ${result.stderr}`);
 	}
-	return getPnpmDependencyPaths(JSON.parse(result.stdout) as PnpmDependency[], packagedDependencies);
+	const [root, ...dependencies] = getPnpmDependencyPaths(JSON.parse(result.stdout) as PnpmDependency[], packagedDependencies);
+	// pnpm reports real paths; keep the extension's own files relative to `cwd`, as with npm and yarn.
+	return [{ ...root, localPath: cwd }, ...dependencies];
 }
 
 export async function detectYarn(cwd: string): Promise<boolean> {
