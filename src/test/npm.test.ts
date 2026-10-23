@@ -90,7 +90,8 @@ describe('getInstalledPackageVersion', () => {
 
 import * as os from 'os';
 import * as path from 'path';
-import { listFileEntries } from '../package';
+import { listFileEntries, prepublish } from '../package';
+import { patchOptionsWithManifest } from '../util';
 import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
 
 interface TestDependency {
@@ -803,4 +804,19 @@ describe('pnpm packaging', function () {
 			assert.deepStrictEqual(describe(await listFileEntries({ cwd })), expected, 'detects pnpm from the workspace root');
 		});
 	}
+});
+
+describe('pnpm options', () => {
+	it('reads `vsce.pnpm` from the manifest', () => {
+		const options: { usePnpm?: boolean } = {};
+		patchOptionsWithManifest(options, { name: 'a', version: '1.0.0', publisher: 'p', engines: { vscode: '*' }, vsce: { pnpm: true } });
+		assert.strictEqual(options.usePnpm, true);
+	});
+
+	it('rejects using yarn and pnpm together', async () => {
+		const cwd = path.join(__dirname, 'fixtures', 'uuid');
+		await assert.rejects(listFileEntries({ cwd, useYarn: true, usePnpm: true }), /Cannot use both yarn and pnpm/);
+		const manifest = { name: 'a', version: '1.0.0', publisher: 'p', engines: { vscode: '*' }, scripts: { 'vscode:prepublish': 'x' } };
+		await assert.rejects(prepublish(cwd, manifest, true, true), /Cannot use both yarn and pnpm/);
+	});
 });

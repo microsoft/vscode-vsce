@@ -63,6 +63,11 @@ export interface IPublishOptions {
 	 * Should use Yarn instead of NPM.
 	 */
 	readonly useYarn?: boolean;
+
+	/**
+	 * Should use pnpm instead of npm.
+	 */
+	readonly usePnpm?: boolean;
 	readonly dependencyEntryPoints?: string[];
 	readonly ignoreFile?: string;
 
@@ -185,7 +190,7 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 		// Validate marketplace requirements before prepublish to avoid unnecessary work
 		validateManifestForPublishing(manifest, options);
 
-		await prepublish(cwd, manifest, options.useYarn);
+		await prepublish(cwd, manifest, options.useYarn, options.usePnpm);
 		await versionBump(options);
 
 		if (options.targets) {
