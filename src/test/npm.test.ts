@@ -785,10 +785,11 @@ describe('pnpm packaging', function () {
 			assert.strictEqual(result.status, 0, result.stdout + result.stderr);
 
 			const cwd = path.join(root, 'ext');
-			const realRoot = fs.realpathSync(root);
+			// The native realpath also expands Windows 8.3 names (RUNNER~1) in the temp folder.
+			const realRoot = fs.realpathSync.native(root);
 			const describe = (files: { path: string; localPath: string }[]) =>
 				files
-					.map(file => `${file.path} <- ${path.relative(realRoot, fs.realpathSync(file.localPath)).replace(/\\/g, '/')}`)
+					.map(file => `${file.path} <- ${path.relative(realRoot, fs.realpathSync.native(file.localPath)).replace(/\\/g, '/')}`)
 					.sort();
 			const expected = [
 				'index.js <- ext/index.js',

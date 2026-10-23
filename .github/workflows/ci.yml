@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PNPM_VERSION: 11.28.8
+
 jobs:
   test:
     name: Test on ${{ matrix.os }}
@@ -31,8 +34,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
       
+      - name: Install pnpm
+        run: |
+          npm install --global pnpm@${{ env.PNPM_VERSION }}
+          pnpm --version
+
       - name: Run tests
         run: npm test
+        env:
+          # Fail instead of skipping the tests that run pnpm.
+          VSCE_TEST_REQUIRE_PNPM: '1'
 
       - name: Install Linux credential-test prerequisites
         if: runner.os == 'Linux'
