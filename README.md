@@ -64,6 +64,15 @@ Supported package managers:
 
 - `npm >=6`
 - `yarn >=1 <2`
+- `pnpm >=11` (tested with 11.28.8 and 12.15.0)
+
+### pnpm
+
+`vsce` uses pnpm when you pass `--pnpm`, when `package.json` has `"vsce": { "pnpm": true }`, or when it finds a `pnpm-workspace.yaml` or `pnpm-lock.yaml` in the extension folder or in a parent folder (it stops at a nearer `package-lock.json`, `npm-shrinkwrap.json` or `yarn.lock`). It reads the production dependencies with `pnpm list --prod --json --depth Infinity --filter .`, so it works for workspace members and standalone projects, with the isolated and the hoisted (`nodeLinker: hoisted`) layout.
+
+In the package, dependencies are always laid out like npm would install them: each package goes in the highest `node_modules` folder where every package that needs it finds the right version, and is only nested when another version is already there. It doesn't matter where pnpm installed them. pnpm must be installed: `vsce` uses the pnpm that started it (for example `pnpm exec vsce`), then `pnpm` on `PATH`, then `corepack pnpm`.
+
+When using the API, `listFileEntries({ packageManager: PackageManager.Pnpm })` returns each file's path in the package (`path`) and its path on disk (`localPath`), which can be outside the extension folder.
 
 ## Configuration
 
@@ -135,4 +144,4 @@ Tests can be executed with:
 $ npm test
 ```
 
-> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests.
+> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. The pnpm tests that run [pnpm](https://pnpm.io/installation) are skipped when it isn't installed; set `VSCE_TEST_REQUIRE_PNPM=1` to make them fail instead.

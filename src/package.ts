@@ -1802,9 +1802,21 @@ interface DependencyFile {
 	localPath: string;
 }
 
-/** @public */
+/**
+ * A file included in the extension's package.
+ * @public
+ */
 export interface IListFile {
+	/**
+	 * The path of the file in the package, relative to the extension root and with `/` separators.
+	 * Dependencies are always under `node_modules/`, in the folder Node.js resolves them from.
+	 */
 	readonly path: string;
+
+	/**
+	 * The path of the file on disk. With pnpm this can be outside the extension folder, for example
+	 * in the workspace root's `node_modules` folder or in another workspace package.
+	 */
 	readonly localPath: string;
 }
 

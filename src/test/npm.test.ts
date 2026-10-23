@@ -90,6 +90,7 @@ describe('getInstalledPackageVersion', () => {
 
 import * as os from 'os';
 import * as path from 'path';
+import { PackageManager } from '../api';
 import { listFileEntries, prepublish } from '../package';
 import { patchOptionsWithManifest } from '../util';
 import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
@@ -807,6 +808,13 @@ describe('pnpm packaging', function () {
 });
 
 describe('pnpm options', () => {
+	it('keeps the values of the existing PackageManager members', () => {
+		assert.deepStrictEqual(
+			[PackageManager.Npm, PackageManager.Yarn, PackageManager.None, PackageManager.Pnpm],
+			[0, 1, 2, 3]
+		);
+	});
+
 	it('reads `vsce.pnpm` from the manifest', () => {
 		const options: { usePnpm?: boolean } = {};
 		patchOptionsWithManifest(options, { name: 'a', version: '1.0.0', publisher: 'p', engines: { vscode: '*' }, vsce: { pnpm: true } });

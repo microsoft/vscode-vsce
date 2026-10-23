@@ -23,12 +23,13 @@ export type ICreateVSIXOptions = Pick<IPackageOptions, 'cwd' | 'packagePath'> & 
 export enum PackageManager {
 	Npm,
 	Yarn,
-	Pnpm,
 	None,
+	// Added last, so the values of the existing members don't change.
+	Pnpm,
 }
 
 /**
- * Options for the `listFiles` function.
+ * Options for the `listFiles` and `listFileEntries` functions.
  * @public
  */
 export interface IListFilesOptions {
@@ -91,8 +92,10 @@ export function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
 }
 
 /**
- * Lists files included in an extension package together with their physical
- * source paths.
+ * Lists the files included in the extension's package, with the path of each
+ * file in the package and its path on disk. Use it instead of `listFiles` to
+ * copy the files of an extension whose dependencies aren't in its own
+ * `node_modules` folder, such as a pnpm workspace member.
  * @public
  */
 export function listFileEntries(options: IListFilesOptions = {}): Promise<IListFile[]> {
