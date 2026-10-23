@@ -406,13 +406,16 @@ function isAncestorOrSelf(ancestor: PlacedPackage, node: PlacedPackage): boolean
  *
  * Like npm, each package is placed in the highest `node_modules` folder where Node.js resolves
  * it for every package that depends on it, and is only nested when another version of it is
- * already in the way. Packages are identified by name and version, so dependency cycles and
- * packages that pnpm lists more than once are placed once per folder.
+ * already in the way. When there are several versions of a package, the top-level folder goes to
+ * the one the extension depends on, or else to the one most packages depend on. Packages are
+ * identified by name and version, so dependency cycles and packages that pnpm lists more than
+ * once are placed once per folder.
  */
 export function getPnpmDependencyPaths(
 	roots: PnpmDependency[],
 	packagedDependencies?: string[],
-	warn: (message: string) => void = message => log.warn(message)
+	warn: (message: string) => void = message => log.warn(message),
+	isInstalled: (dependency: PnpmDependency) => boolean = () => true
 ): DependencyPath[] {
 	if (roots.length !== 1) {
 		throw new Error(`Expected pnpm to return one project, received ${roots.length}.`);
@@ -428,6 +431,10 @@ export function getPnpmDependencyPaths(
 	const collect = (dependency: PnpmDependency, pnpmPackage: PnpmPackage) => {
 		const children = Object.entries(dependency.dependencies ?? {}).sort(([a], [b]) => compareNames(a, b));
 		for (const [childName, child] of children) {
+			// pnpm also lists optional dependencies it didn't install, such as binaries for other platforms.
+			if (!isInstalled(child)) {
+				continue;
+			}
 			const childId = getId(childName, child);
 			if (!pnpmPackage.dependencies.has(childName)) {
 				pnpmPackage.dependencies.set(childName, childId);
@@ -456,6 +463,37 @@ export function getPnpmDependencyPaths(
 			}
 			rootDependencies.set(name, id);
 		}
+	}
+
+	// The top-level folder of a name is kept for the version the extension depends on, or else for
+	// the version most packages depend on (if there is one), which saves copies of the others.
+	const topLevel = new Map<string, string>();
+	const dependents = new Map<string, Map<string, number>>();
+	const visited = new Set<string>();
+	const stack = [...rootDependencies.values()];
+	while (stack.length > 0) {
+		const id = stack.pop()!;
+		if (id === rootPackageId || visited.has(id)) {
+			continue;
+		}
+		visited.add(id);
+		for (const [name, dependencyId] of packages.get(id)!.dependencies) {
+			if (!dependents.has(name)) {
+				dependents.set(name, new Map());
+			}
+			const counts = dependents.get(name)!;
+			counts.set(dependencyId, (counts.get(dependencyId) ?? 0) + 1);
+			stack.push(dependencyId);
+		}
+	}
+	for (const [name, counts] of dependents) {
+		const [first, second] = [...counts].sort((a, b) => b[1] - a[1]);
+		if (second && first[1] > second[1]) {
+			topLevel.set(name, first[0]);
+		}
+	}
+	for (const [name, id] of rootDependencies) {
+		topLevel.set(name, id);
 	}
 
 	// Place packages breadth-first, as npm does.
@@ -496,7 +534,9 @@ export function getPnpmDependencyPaths(
 				levels.unshift(level);
 			}
 
-			const level = levels.find(level => canPlace(name, id, level));
+			const level = levels.find(
+				level => (level !== rootNode || (topLevel.get(name) ?? id) === id) && canPlace(name, id, level)
+			);
 			let ancestor: PlacedPackage | undefined = level;
 			while (ancestor && ancestor.id !== id) {
 				ancestor = ancestor.parent;
@@ -711,7 +751,12 @@ export async function getPnpmDependencies(cwd: string, packagedDependencies?: st
 	if (result.status !== 0) {
 		throw new Error(`'pnpm ${pnpmListArgs.join(' ')}' failed with exit code ${result.status}: ${result.stderr}`);
 	}
-	const [root, ...dependencies] = getPnpmDependencyPaths(JSON.parse(result.stdout) as PnpmDependency[], packagedDependencies);
+	const [root, ...dependencies] = getPnpmDependencyPaths(
+		JSON.parse(result.stdout) as PnpmDependency[],
+		packagedDependencies,
+		undefined,
+		dependency => fs.existsSync(dependency.path)
+	);
 	// pnpm reports real paths; keep the extension's own files relative to `cwd`, as with npm and yarn.
 	return [{ ...root, localPath: cwd }, ...dependencies];
 }

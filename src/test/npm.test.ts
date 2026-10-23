@@ -161,6 +161,47 @@ describe('pnpm dependencies', () => {
 		]);
 	});
 
+	it('keeps the top-level folder for the version most packages depend on', () => {
+		const result = getPnpmDependencyPaths(
+			[
+				root({
+					editor: dep('editor@1', { entities: dep('entities@6') }),
+					'markdown-it': dep('markdown-it@1', { entities: dep('entities@4') }),
+					parser: dep('parser@1', { serializer: dep('serializer@1', { entities: deduped('entities@4') }) }),
+				}),
+			],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/editor <- /store/editor@1',
+			'node_modules/markdown-it <- /store/markdown-it@1',
+			'node_modules/parser <- /store/parser@1',
+			'node_modules/editor/node_modules/entities <- /store/entities@6',
+			'node_modules/entities <- /store/entities@4',
+			'node_modules/serializer <- /store/serializer@1',
+		]);
+	});
+
+	it('keeps the top-level folder for the version the extension depends on', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ a: dep('a@1', { x: dep('x@1') }), b: dep('b@1', { x: deduped('x@1') }), x: dep('x@2') })],
+			undefined,
+			noWarnings
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@1',
+			'node_modules/x <- /store/x@2',
+			'node_modules/a/node_modules/x <- /store/x@1',
+			'node_modules/b/node_modules/x <- /store/x@1',
+		]);
+	});
+
 	it('uses the dependencies of deduped packages from their first occurrence', () => {
 		const result = getPnpmDependencyPaths(
 			[root({ a: dep('a@1', { shared: deduped('shared@1') }), b: dep('b@1', { shared: dep('shared@1', { leaf: dep('leaf@1') }) }) })],
@@ -258,6 +299,21 @@ describe('pnpm dependencies', () => {
 			'node_modules/a/node_modules/b <- /store/b@1',
 			'node_modules/a/node_modules/p <- /store/p@1',
 			'node_modules/a/node_modules/p/node_modules/n <- /store/n@2',
+		]);
+	});
+
+	it('skips packages that pnpm lists but did not install', () => {
+		const result = getPnpmDependencyPaths(
+			[root({ canvas: dep('canvas@1', { 'canvas-darwin': dep('canvas-darwin@1'), 'canvas-linux': dep('canvas-linux@1') }) })],
+			undefined,
+			noWarnings,
+			dependency => dependency.path !== '/store/canvas-linux@1'
+		);
+
+		assert.deepStrictEqual(paths(result), [
+			'. <- /extension',
+			'node_modules/canvas <- /store/canvas@1',
+			'node_modules/canvas-darwin <- /store/canvas-darwin@1',
 		]);
 	});
 
