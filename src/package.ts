@@ -807,7 +807,10 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return `${isImage}[${title}](${link})`;
 				}
 
-				const isLinkRelative = !/^\w+:\/\//.test(link) && link[0] !== '#';
+				// Links such as `tel:+15551234`, `vscode:extension/publisher.name` or `command:workbench.action.openSettings`
+				// have a URI scheme and are absolute, like `mailto:` above. Images keep the stricter `scheme://` check.
+				const hasUriScheme = !isImage && /^[a-z][a-z0-9+.-]*:/i.test(link);
+				const isLinkRelative = !/^\w+:\/\//.test(link) && !hasUriScheme && link[0] !== '#';
 
 				if (!this.baseContentUrl && !this.baseImagesUrl) {
 					const asset = isImage ? 'image' : 'link';

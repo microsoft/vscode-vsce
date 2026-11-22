@@ -2926,6 +2926,39 @@ describe('MarkdownProcessor', () => {
 			});
 	});
 
+	it('should not rewrite links that already have a URI scheme', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const contents = [
+			'[call](tel:+15551234)',
+			'[extension](vscode:extension/ms-python.python)',
+			'[settings](command:workbench.action.openSettings)',
+			'[![badge](images/badge.png)](tel:+15551234)',
+			'[docs](docs/usage.md)',
+		].join('\n');
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		const file = await processor.onFile(readme);
+		const actual = await read(file);
+
+		assert.strictEqual(
+			actual,
+			[
+				'[call](tel:+15551234)',
+				'[extension](vscode:extension/ms-python.python)',
+				'[settings](command:workbench.action.openSettings)',
+				'[![badge](https://github.com/username/repository/raw/HEAD/images/badge.png)](tel:+15551234)',
+				'[docs](https://github.com/username/repository/blob/HEAD/docs/usage.md)',
+			].join('\n')
+		);
+	});
+
 	it('should replace issue links with urls if its a github repo.', () => {
 		const manifest = {
 			name: 'test',
