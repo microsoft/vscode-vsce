@@ -977,8 +977,8 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 			return undefined;
 		}
 
-		const gitHubRegex = /(?<domain>github(\.com\/|:))(?<project>(?:[^/]+)\/(?:[^/]+))(\/|$)/;
-		const gitLabRegex = /(?<domain>gitlab(\.com\/|:))(?<project>(?:[^/]+)(\/(?:[^/]+))+)(\/|$)/;
+		const gitHubRegex = /(?<domain>github(\.com[/:]|:))(?<project>(?:[^/]+)\/(?:[^/]+))(\/|$)/;
+		const gitLabRegex = /(?<domain>gitlab(\.com[/:]|:))(?<project>(?:[^/]+)(\/(?:[^/]+))+)(\/|$)/;
 		const match = ((gitHubRegex.exec(repository) || gitLabRegex.exec(repository)) as unknown) as {
 			groups: Record<string, string>;
 		};

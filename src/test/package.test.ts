@@ -2720,6 +2720,33 @@ describe('MarkdownProcessor', () => {
 			});
 	});
 
+	it('should infer baseContentUrl if its a github repo (ssh format)', () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			description: 'test extension',
+			engines: Object.create(null),
+			repository: 'git@github.com:username/repository.git',
+		};
+
+		const root = fixture('readme');
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = {
+			path: 'extension/readme.md',
+			localPath: path.join(root, 'readme.md'),
+		};
+
+		return processor
+			.onFile(readme)
+			.then(file => read(file))
+			.then(actual => {
+				return fs.promises.readFile(path.join(root, 'readme.default.md'), 'utf8').then(expected => {
+					assert.strictEqual(actual, expected);
+				});
+			});
+	});
+
 	it('should infer baseContentUrl if its a gitlab repo', () => {
 		const manifest = {
 			name: 'test',
@@ -2782,6 +2809,33 @@ describe('MarkdownProcessor', () => {
 			description: 'test extension',
 			engines: Object.create(null),
 			repository: 'gitlab:username/repository',
+		};
+
+		const root = fixture('readme');
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = {
+			path: 'extension/readme.md',
+			localPath: path.join(root, 'readme.md'),
+		};
+
+		return processor
+			.onFile(readme)
+			.then(file => read(file))
+			.then(actual => {
+				return fs.promises.readFile(path.join(root, 'readme.gitlab.default.md'), 'utf8').then(expected => {
+					assert.strictEqual(actual, expected);
+				});
+			});
+	});
+
+	it('should infer baseContentUrl if its a gitlab repo (ssh format)', () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			description: 'test extension',
+			engines: Object.create(null),
+			repository: 'git@gitlab.com:username/repository.git',
 		};
 
 		const root = fixture('readme');
