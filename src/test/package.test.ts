@@ -3070,6 +3070,26 @@ describe('MarkdownProcessor', () => {
 			});
 	});
 
+	it('should not replace issue links with urls if its an ssh url of a host that only ends with github or gitlab', async () => {
+		const root = fixture('readme');
+		const expected = await fs.promises.readFile(path.join(root, 'readme.github.md'), 'utf8');
+
+		for (const repository of ['git@mygithub.com:username/repository.git', 'git@mygitlab.com:username/repository.git']) {
+			const manifest = {
+				name: 'test',
+				publisher: 'mocha',
+				version: '0.0.1',
+				description: 'test extension',
+				engines: Object.create(null),
+				repository,
+			};
+
+			const processor = new ReadmeProcessor(manifest, {});
+			const file = await processor.onFile({ path: 'extension/readme.md', localPath: path.join(root, 'readme.github.md') });
+			assert.strictEqual(await read(file), expected, repository);
+		}
+	});
+
 	it('should replace issue links with urls if its a gitlab repo.', () => {
 		const manifest = {
 			name: 'test',
