@@ -977,9 +977,12 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 			return undefined;
 		}
 
-		// Matches `github.com/`, `github.com:22/` (URLs with a port), `github.com:` (SSH, like `git@github.com:owner/repo`) and `github:`
-		const gitHubRegex = /(?<domain>github(\.com(:\d+)?\/|\.com:|:))(?<project>(?:[^/]+)\/(?:[^/]+))(\/|$)/;
-		const gitLabRegex = /(?<domain>gitlab(\.com(:\d+)?\/|\.com:|:))(?<project>(?:[^/]+)(\/(?:[^/]+))+)(\/|$)/;
+		// Drop the port of a URL with a scheme (`ssh://git@github.com:22/owner/repo`), but not the path of an SCP-like URL (`git@gitlab.com:123/group/repo`)
+		repository = repository.replace(/^([a-z][a-z\d+.-]*:\/\/[^/]*):\d+(?=\/)/i, '$1');
+
+		// Matches `github.com/`, `github.com:` (SSH, like `git@github.com:owner/repo`) and `github:`
+		const gitHubRegex = /(?<domain>github(\.com[/:]|:))(?<project>(?:[^/]+)\/(?:[^/]+))(\/|$)/;
+		const gitLabRegex = /(?<domain>gitlab(\.com[/:]|:))(?<project>(?:[^/]+)(\/(?:[^/]+))+)(\/|$)/;
 		const match = ((gitHubRegex.exec(repository) || gitLabRegex.exec(repository)) as unknown) as {
 			groups: Record<string, string>;
 		};
