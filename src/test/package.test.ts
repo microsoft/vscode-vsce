@@ -2720,31 +2720,24 @@ describe('MarkdownProcessor', () => {
 			});
 	});
 
-	it('should infer baseContentUrl if its a github repo (ssh format)', () => {
-		const manifest = {
-			name: 'test',
-			publisher: 'mocha',
-			version: '0.0.1',
-			description: 'test extension',
-			engines: Object.create(null),
-			repository: 'git@github.com:username/repository.git',
-		};
-
+	it('should infer baseContentUrl if its a github repo (ssh format)', async () => {
 		const root = fixture('readme');
-		const processor = new ReadmeProcessor(manifest, {});
-		const readme = {
-			path: 'extension/readme.md',
-			localPath: path.join(root, 'readme.md'),
-		};
+		const expected = await fs.promises.readFile(path.join(root, 'readme.default.md'), 'utf8');
 
-		return processor
-			.onFile(readme)
-			.then(file => read(file))
-			.then(actual => {
-				return fs.promises.readFile(path.join(root, 'readme.default.md'), 'utf8').then(expected => {
-					assert.strictEqual(actual, expected);
-				});
-			});
+		for (const repository of ['git@github.com:username/repository.git', 'ssh://git@github.com:22/username/repository.git']) {
+			const manifest = {
+				name: 'test',
+				publisher: 'mocha',
+				version: '0.0.1',
+				description: 'test extension',
+				engines: Object.create(null),
+				repository,
+			};
+
+			const processor = new ReadmeProcessor(manifest, {});
+			const file = await processor.onFile({ path: 'extension/readme.md', localPath: path.join(root, 'readme.md') });
+			assert.strictEqual(await read(file), expected, repository);
+		}
 	});
 
 	it('should infer baseContentUrl if its a gitlab repo', () => {
@@ -2828,31 +2821,24 @@ describe('MarkdownProcessor', () => {
 			});
 	});
 
-	it('should infer baseContentUrl if its a gitlab repo (ssh format)', () => {
-		const manifest = {
-			name: 'test',
-			publisher: 'mocha',
-			version: '0.0.1',
-			description: 'test extension',
-			engines: Object.create(null),
-			repository: 'git@gitlab.com:username/repository.git',
-		};
-
+	it('should infer baseContentUrl if its a gitlab repo (ssh format)', async () => {
 		const root = fixture('readme');
-		const processor = new ReadmeProcessor(manifest, {});
-		const readme = {
-			path: 'extension/readme.md',
-			localPath: path.join(root, 'readme.md'),
-		};
+		const expected = await fs.promises.readFile(path.join(root, 'readme.gitlab.default.md'), 'utf8');
 
-		return processor
-			.onFile(readme)
-			.then(file => read(file))
-			.then(actual => {
-				return fs.promises.readFile(path.join(root, 'readme.gitlab.default.md'), 'utf8').then(expected => {
-					assert.strictEqual(actual, expected);
-				});
-			});
+		for (const repository of ['git@gitlab.com:username/repository.git', 'ssh://git@gitlab.com:22/username/repository.git']) {
+			const manifest = {
+				name: 'test',
+				publisher: 'mocha',
+				version: '0.0.1',
+				description: 'test extension',
+				engines: Object.create(null),
+				repository,
+			};
+
+			const processor = new ReadmeProcessor(manifest, {});
+			const file = await processor.onFile({ path: 'extension/readme.md', localPath: path.join(root, 'readme.md') });
+			assert.strictEqual(await read(file), expected, repository);
+		}
 	});
 
 	it('should replace relative links with GitLab URLs while respecting gitlabBranch', () => {
