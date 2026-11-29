@@ -685,7 +685,7 @@ export class TagsProcessor extends BaseProcessor {
 		const chatParticipants = doesContribute('chatParticipants') ? ['chat-participant'] : [];
 		const languageModelTools = doesContribute('languageModelTools') ? ['tools', 'language-model-tools'] : [];
 		const languageModels = doesContribute('languageModelChatProviders') ? ['language-models'] : [];
-		const mcp = doesContribute('modelContextServerCollections') ? ['mcp', 'language-model-tools'] : [];
+		const mcp = doesContribute('mcpServerDefinitionProviders') ? ['mcp', 'language-model-tools'] : [];
 
 		const localizationContributions = ((contributes && contributes['localizations']) ?? []).reduce<string[]>(
 			(r, l) => [...r, `lp-${l.languageId}`, ...toLanguagePackTags(l.translations, l.languageId)],

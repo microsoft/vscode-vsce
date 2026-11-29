@@ -1516,7 +1516,7 @@ describe('toVsixManifest', () => {
 			version: '0.0.1',
 			engines: Object.create(null),
 			contributes: {
-				modelContextServerCollections: [{ label: 'test', id: 'test' }],
+				mcpServerDefinitionProviders: [{ label: 'test', id: 'test' }],
 			},
 		};
 
