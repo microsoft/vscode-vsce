@@ -2416,6 +2416,7 @@ describe('LaunchEntryPointProcessor', () => {
 		const files = [{ path: 'extension/out/src/extension.js', contents: Buffer.from('') }];
 		await _toVsixManifest(manifest, files);
 	});
+
 	it('should work even if .mjs extension is not used', async () => {
 		const manifest = createManifest({ main: 'out/src/extension' });
 		const files = [{ path: 'extension/out/src/extension.mjs', contents: Buffer.from('') }];
