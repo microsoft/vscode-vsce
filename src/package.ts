@@ -2133,8 +2133,9 @@ export async function printAndValidatePackagedFiles(files: IFile[], cwd: string,
 	if (files.length > 5000 || jsFiles.length > 100) {
 		let message = '';
 		message += `This extension consists of ${styleText('bold', String(files.length))} files, out of which ${styleText('bold', String(jsFiles.length))} are JavaScript files. `;
-		message += `For performance reasons, you should bundle your extension: ${styleText('underline', 'https://aka.ms/vscode-bundle-extension')}. `;
-		message += `You should also exclude unnecessary files by adding them to your .vscodeignore: ${styleText('underline', 'https://aka.ms/vscode-vscodeignore')}.\n`;
+		message += `A large file count may affect extension performance. Run ${styleText('bold', 'vsce ls --tree')} to see what is included. `;
+		message += `If your extension entry point is not already bundled, consider bundling it: ${styleText('underline', 'https://aka.ms/vscode-bundle-extension')}. `;
+		message += `Exclude only files your extension does not need at runtime, using .vscodeignore or the package.json files field: ${styleText('underline', 'https://aka.ms/vscode-vscodeignore')}.\n`;
 		util.log.warn(message);
 	}
 

@@ -21,6 +21,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as assert from 'assert';
 import { tmpdir } from 'os';
+import { stripVTControlCharacters } from 'util';
 import { spawnSync } from 'child_process';
 import { XMLManifest, parseXmlManifest, parseContentTypes } from '../xml';
 import { flatten, log } from '../util';
@@ -90,7 +91,7 @@ function createManifest(extra: Partial<ManifestPackage> = {}): ManifestPackage {
 }
 
 const PROCESS_ERROR_MESSAGE = 'PROCESS ERROR';
-async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<void> {
+async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<string[]> {
 	const originalLogError = log.error;
 	const originalLogWarn = log.warn;
 	const originalProcessExit = process.exit;
@@ -144,6 +145,8 @@ async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, ma
 	if (messages.length) {
 		throw new Error(messages.join('\n'));
 	}
+
+	return warns.map(message => stripVTControlCharacters(message));
 }
 
 async function processExitExpected(fn: () => Promise<any>, errorMessage: string): Promise<void> {
@@ -254,6 +257,31 @@ describe('collect', function () {
 			'extension/package.json',
 			'extension/readme.md',
 		]);
+	});
+
+	it('describes many runtime assets as a file-count advisory', async () => {
+		const cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-file-count-'));
+		try {
+			const manifest = createManifest({ main: './dist/extension.cjs', files: ['dist/**'] });
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(manifest));
+			const runtime = path.join(cwd, 'dist', 'runtime');
+			fs.mkdirSync(runtime, { recursive: true });
+			fs.writeFileSync(path.join(cwd, 'dist', 'extension.cjs'), 'exports.activate = () => {};');
+			for (let i = 0; i < 101; i++) {
+				fs.writeFileSync(path.join(runtime, `part-${i}.js`), 'export default 0;');
+			}
+			const files = await collect(manifest, { cwd, dependencies: false });
+			const atThreshold = files.filter(file => !file.path.endsWith('/part-100.js'));
+			await testPrintAndValidatePackagedFiles(atThreshold, cwd, manifest, {}, false, false);
+			const warnings = await testPrintAndValidatePackagedFiles(files, cwd, manifest, {}, false, true);
+			assert.strictEqual(warnings.length, 1);
+			assert.ok(warnings[0].includes(`${files.length} files, out of which 101 are JavaScript files`));
+			assert.match(warnings[0], /vsce ls --tree/);
+			assert.match(warnings[0], /if your extension entry point is not already bundled/i);
+			assert.doesNotMatch(warnings[0], /you should bundle your extension/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it('manifest.files unused-files-patterns check 1', async () => {
