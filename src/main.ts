@@ -2,6 +2,7 @@ import { Command, Option } from 'commander';
 import { packageCommand, ls, Targets, generateManifest, verifySignature } from './package';
 import { publish, unpublish } from './publish';
 import { show } from './show';
+import { verifyPackage } from './verify';
 import { search } from './search';
 import { listPublishers, deletePublisher, loginPublisher, logoutPublisher, verifyPat } from './store';
 import { getLatestVersion } from './npm';
@@ -354,6 +355,11 @@ module.exports = function (argv: string[]): void {
 		.requiredOption('-i, --packagePath <path>', 'Path to the VSIX package')
 		.option('-o, --out <path>', 'Output the extension manifest to <path> location (defaults to <packagename>.manifest)')
 		.action(({ packagePath, out }) => main(generateManifest(packagePath, out)));
+
+	program
+		.command('verify-package <packagePath>')
+		.description('Checks the structure of a VSIX file: required files, manifests, content types, declared assets and entrypoints.')
+		.action(packagePath => main(verifyPackage(packagePath)));
 
 	program
 		.command('verify-signature')
