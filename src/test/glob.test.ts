@@ -598,6 +598,69 @@ describe('glob: .vscodeignore rules', function () {
 
 		await assert.rejects(() => list(cwd, { ignoreFile: path.join(cwd, 'does-not-exist.ignore') }));
 	});
+
+	async function withReaddirSpy(fn: (readdirPaths: string[]) => Promise<void>): Promise<void> {
+		const readdirPaths: string[] = [];
+		// eslint-disable-next-line @typescript-eslint/no-require-imports
+		const fsModule = require('fs') as typeof fs;
+		const originalReaddir = fsModule.readdir;
+		const originalReaddirSync = fsModule.readdirSync;
+
+		fsModule.readdir = ((...args: Parameters<typeof fs.readdir>) => {
+			readdirPaths.push(String(args[0]));
+			return (originalReaddir as (...a: unknown[]) => unknown)(...args);
+		}) as typeof fs.readdir;
+
+		fsModule.readdirSync = ((...args: Parameters<typeof fs.readdirSync>) => {
+			readdirPaths.push(String(args[0]));
+			return (originalReaddirSync as (...a: unknown[]) => unknown)(...args);
+		}) as typeof fs.readdirSync;
+
+		try {
+			await fn(readdirPaths);
+		} finally {
+			fsModule.readdir = originalReaddir;
+			fsModule.readdirSync = originalReaddirSync;
+		}
+	}
+
+	it('should not traverse directories ignored in .vscodeignore', async () => {
+		const cwd = createExtension({
+			'.vscodeignore': '.worktrees\n',
+			'src/a.js': '',
+			'.worktrees/wt1/node_modules/pkg/index.js': '',
+			'.worktrees/wt1/.git/HEAD': '',
+		});
+
+		await withReaddirSpy(async readdirPaths => {
+			assert.deepStrictEqual(await list(cwd), ['package.json', 'src/a.js']);
+			assert.ok(
+				!readdirPaths.some(p => p.includes('.worktrees')),
+				`Expected .worktrees not to be traversed, but readdir was called on: ${readdirPaths.join(', ')}`
+			);
+		});
+	});
+
+	it('should prune ignored directories even when unrelated negation rules exist', async () => {
+		const cwd = createExtension({
+			'.vscodeignore': '.worktrees/\ndist/**\n!dist/keep.js\n',
+			'src/a.js': '',
+			'dist/keep.js': '',
+			'dist/drop.js': '',
+			'.worktrees/wt1/sub/file.js': '',
+		});
+
+		await withReaddirSpy(async readdirPaths => {
+			assert.deepStrictEqual(await list(cwd), ['dist/keep.js', 'package.json', 'src/a.js']);
+			assert.ok(
+				!readdirPaths.some(p => p.includes('.worktrees')),
+				`Expected .worktrees not to be traversed, but readdir was called on: ${readdirPaths.join(', ')}`
+			);
+		});
+	});
+
+	it('should still traverse an ignored directory when a broad glob negation could match inside it', () =>
+		ignoreTest('dist/**\n!**/*.js\n', { 'dist/a.js': '', 'dist/b.txt': '' }, ['dist/a.js', 'package.json']));
 });
 
 describe('glob: package.json files property', function () {
