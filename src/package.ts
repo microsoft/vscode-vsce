@@ -1727,13 +1727,91 @@ function asFile(entry: fs.Dirent): fs.Dirent {
  */
 const caseSensitiveMatch = process.platform !== 'win32' && process.platform !== 'darwin';
 
+const globMagicRegex = /[*?[\]{}()!@+]/;
+
+function getStaticPrefixSegments(pattern: string): string[] {
+	const segments = pattern.replace(/^\.\//, '').split('/');
+	const prefix: string[] = [];
+
+	for (const segment of segments) {
+		if (!segment || globMagicRegex.test(segment)) {
+			break;
+		}
+		prefix.push(segment);
+	}
+
+	return prefix;
+}
+
+function segmentsPrefixMatch(a: string[], b: string[]): boolean {
+	const len = Math.min(a.length, b.length);
+	for (let i = 0; i < len; i++) {
+		if (a[i] !== b[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Returns directory ignore patterns that can be safely pruned during `tinyglobby` traversal
+ * without skipping files that might be re-included by a negation (`!`) rule.
+ */
+function getPrunableIgnores(ignores: string[], negates: string[]): string[] {
+	const parsedNegates = negates.map(raw => {
+		const pattern = raw.replace(/^\s*!/, '');
+		return {
+			pattern,
+			prefix: getStaticPrefixSegments(pattern),
+			hasGlob: globMagicRegex.test(pattern),
+		};
+	});
+
+	return ignores.filter(pattern => {
+		if (!pattern.endsWith('/**') || pattern === '/**') {
+			return false;
+		}
+
+		const dirPattern = pattern.slice(0, -3);
+		if (!dirPattern) {
+			return false;
+		}
+
+		if (dirPattern.startsWith('**/')) {
+			const rest = dirPattern.slice(3);
+			if (!rest || globMagicRegex.test(rest) || rest.includes('/')) {
+				return false;
+			}
+			return !parsedNegates.some(n => n.hasGlob || n.pattern.split('/').includes(rest));
+		}
+
+		if (globMagicRegex.test(dirPattern)) {
+			return false;
+		}
+
+		const dirSegments = dirPattern.split('/').filter(Boolean);
+		if (dirSegments.length === 0) {
+			return false;
+		}
+
+		return !parsedNegates.some(n => {
+			if (!segmentsPrefixMatch(dirSegments, n.prefix)) {
+				return false;
+			}
+			return n.prefix.length >= dirSegments.length || n.hasGlob;
+		});
+	});
+}
+
 async function collectAllFiles(
 	cwd: string,
 	dependencies: 'npm' | 'yarn' | 'none' | undefined,
 	dependencyEntryPoints?: string[],
-	followSymlinks: boolean = true
+	followSymlinks: boolean = true,
+	prunableIgnores: string[] = []
 ): Promise<string[]> {
 	const deps = await getDependencies(cwd, dependencies, dependencyEntryPoints);
+	const resolvedCwd = path.resolve(cwd);
 	const promises = deps.map(dep =>
 		glob('**', {
 			cwd: dep,
@@ -1742,7 +1820,7 @@ async function collectAllFiles(
 			fs: followSymlinks ? undefined : symlinksAsFilesFileSystem,
 			caseSensitiveMatch,
 			dot: true,
-			ignore: ['node_modules/**'],
+			ignore: path.resolve(dep) === resolvedCwd ? ['node_modules/**', ...prunableIgnores] : ['node_modules/**'],
 		}).then(files => files.map(f => path.relative(cwd, path.join(dep, f))).map(f => f.replace(/\\/g, '/')))
 	);
 
@@ -1764,7 +1842,7 @@ function getDependenciesOption(options: IPackageOptions): 'npm' | 'yarn' | 'none
 	}
 }
 
-function collectFiles(
+async function collectFiles(
 	cwd: string,
 	dependencies: 'npm' | 'yarn' | 'none' | undefined,
 	dependencyEntryPoints?: string[],
@@ -1776,62 +1854,49 @@ function collectFiles(
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(files => {
-		files = files.filter(f => !/\r$/m.test(f));
-
-		return (
-			fs.promises
-				.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
-				.catch<string>(err =>
-					err.code !== 'ENOENT' ?
-						Promise.reject(err) :
-						ignoreFile ?
-							Promise.reject(err) :
-							// No .vscodeignore file exists
-							manifestFileIncludes ?
-								// include all files in manifestFileIncludes and ignore the rest
-								Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
-								// "files" property not used in package.json
-								Promise.resolve('')
-				)
-
-				// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
-				.then(rawIgnore =>
-					rawIgnore
-						.split(/[\n\r]/)
-						.map(s => s.trim())
-						.filter(s => !!s)
-						.filter(i => !/^\s*#/.test(i))
-				)
-
-				// Add '/**' to possible folder names
-				.then(ignore => [
-					...ignore,
-					...ignore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
-				])
-
-				// Combine with default ignore list
-				.then(ignore => [...defaultIgnore, ...ignore, ...notIgnored])
-
-				// Split into ignore and negate list
-				.then(ignore =>
-					ignore.reduce<[string[], string[]]>(
-						(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
-						[[], []]
-					)
-				)
-				.then(r => ({ ignore: r[0], negate: r[1] }))
-
-				// Filter out files
-				.then(({ ignore, negate }) =>
-					files.filter(
-						f =>
-							!ignore.some(i => minimatch(f, i, minimatchOptions)) ||
-							negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
-					)
-				)
+	const rawIgnore = await fs.promises
+		.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
+		.catch<string>(err =>
+			err.code !== 'ENOENT' ?
+				Promise.reject(err) :
+				ignoreFile ?
+					Promise.reject(err) :
+					// No .vscodeignore file exists
+					manifestFileIncludes ?
+						// include all files in manifestFileIncludes and ignore the rest
+						Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
+						// "files" property not used in package.json
+						Promise.resolve('')
 		);
-	});
+
+	// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
+	const parsedIgnore = rawIgnore
+		.split(/[\n\r]/)
+		.map(s => s.trim())
+		.filter(s => !!s)
+		.filter(i => !/^\s*#/.test(i));
+
+	// Add '/**' to possible folder names
+	const expandedIgnore = [
+		...parsedIgnore,
+		...parsedIgnore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
+	];
+
+	// Combine with default ignore list and split into ignore and negate list
+	const [ignore, negate] = [...defaultIgnore, ...expandedIgnore, ...notIgnored].reduce<[string[], string[]]>(
+		(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
+		[[], []]
+	);
+
+	const prunableIgnores = getPrunableIgnores(ignore, negate);
+	const files = (await collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks, prunableIgnores))
+		.filter(f => !/\r$/m.test(f));
+
+	return files.filter(
+		f =>
+			!ignore.some(i => minimatch(f, i, minimatchOptions)) ||
+			negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
+	);
 }
 
 export function processFiles(processors: IProcessor[], files: IFile[]): Promise<IFile[]> {
