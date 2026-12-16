@@ -91,7 +91,7 @@ describe('getInstalledPackageVersion', () => {
 import * as os from 'os';
 import * as path from 'path';
 import { PackageManager } from '../api';
-import { listFileEntries, prepublish } from '../package';
+import { listFileEntries, pack, prepublish } from '../package';
 import { patchOptionsWithManifest } from '../util';
 import { detectPnpm, findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../npm';
 
@@ -829,9 +829,12 @@ describe('pnpm packaging', function () {
 					version: '1.0.0',
 					engines: { vscode: '*' },
 					dependencies: { a: 'workspace:*', b: 'workspace:*' },
+					files: ['index.js', 'node_modules/**', '!node_modules/a/dist/skip.js'],
 				},
 				'ext/index.js': '',
 				...member('a', ['shared']),
+				'a/dist/keep.js': 'module.exports = 42;',
+				'a/dist/skip.js': '',
 				...member('b', ['shared']),
 				...member('shared', ['a']),
 			});
@@ -849,6 +852,7 @@ describe('pnpm packaging', function () {
 					.sort();
 			const expected = [
 				'index.js <- ext/index.js',
+				'node_modules/a/dist/keep.js <- a/dist/keep.js',
 				'node_modules/a/index.js <- a/index.js',
 				'node_modules/a/package.json <- a/package.json',
 				'node_modules/b/index.js <- b/index.js',
@@ -860,6 +864,10 @@ describe('pnpm packaging', function () {
 
 			assert.deepStrictEqual(describe(await listFileEntries({ cwd, usePnpm: true })), expected);
 			assert.deepStrictEqual(describe(await listFileEntries({ cwd })), expected, 'detects pnpm from the workspace root');
+
+			const { files } = await pack({ cwd, usePnpm: true, packagePath: path.join(root, 'ext.vsix'), skipLicense: true, allowMissingRepository: true });
+			assert.ok(files.some(file => file.path === 'extension/node_modules/a/dist/keep.js'));
+			assert.ok(!files.some(file => file.path.endsWith('skip.js')));
 		});
 	}
 });

@@ -1750,17 +1750,17 @@ const defaultIgnore = [
  * Directories that `excludesDirectory` returns true for, given their path in the package, are
  * hidden from the crawler so it doesn't read them at all.
  */
-function createCrawlerFileSystem(dep: DependencyPath, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
+function createCrawlerFileSystem(cwd: string, dep: DependencyPath, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
 	const isIncluded = (entry: fs.Dirent, dir: string) => {
 		if (!entry.isDirectory()) {
 			return true;
 		}
 
-		const relativePath = path.posix.join(dep.path, path.relative(dep.localPath, path.join(dir, entry.name)).replace(/\\/g, '/'));
+		const relativePath = pathInPackage(cwd, dep, path.relative(dep.localPath, path.join(dir, entry.name)));
 
 		// Files below `cwd` or its parents (`''`, `..`, `../..`) aren't listed under that path, as `..`
 		// resolves away, so they can't be excluded by it. A dependency root can be a parent of `cwd`.
-		return relativePath === '.' || /^(\.\.(\/\.\.)*)?$/.test(relativePath) || !excludesDirectory(relativePath);
+		return /^(\.\.(\/\.\.)*)?$/.test(relativePath) || !excludesDirectory(relativePath);
 	};
 	const toEntries = (dir: string, entries: fs.Dirent[]) =>
 		entries.map(asFile).filter(entry => isIncluded(entry, dir));
@@ -1797,9 +1797,9 @@ function asFile(entry: fs.Dirent): fs.Dirent {
  */
 const caseSensitiveMatch = process.platform !== 'win32' && process.platform !== 'darwin';
 
-interface DependencyFile {
-	path: string;
-	localPath: string;
+function pathInPackage(cwd: string, dep: DependencyPath, file: string): string {
+	// npm can list a parent of cwd. Resolve the file before making it relative, so ../ext/src is src.
+	return util.normalize(path.relative(cwd, path.join(cwd, dep.path, file)));
 }
 
 /**
@@ -1826,7 +1826,7 @@ async function collectAllFiles(
 	dependencyEntryPoints?: string[],
 	followSymlinks: boolean = true,
 	excludesDirectory: (relativePath: string) => boolean = () => false
-): Promise<DependencyFile[]> {
+): Promise<IListFile[]> {
 	let packageManager = dependencies;
 	if (packageManager === undefined) {
 		packageManager = await detectYarn(cwd) ? 'yarn' : await detectPnpm(cwd) ? 'pnpm' : 'npm';
@@ -1844,13 +1844,13 @@ async function collectAllFiles(
 			cwd: dep.localPath,
 			onlyFiles: true,
 			followSymbolicLinks: followSymlinks,
-			fs: followSymlinks ? undefined : createCrawlerFileSystem(dep, excludesDirectory),
+			fs: followSymlinks ? undefined : createCrawlerFileSystem(cwd, dep, excludesDirectory),
 			caseSensitiveMatch,
 			dot: true,
 			ignore: ['node_modules/**'],
 		}).then(files =>
 			files.map(file => ({
-				path: path.posix.join(dep.path, file.replace(/\\/g, '/')),
+				path: pathInPackage(cwd, dep, file),
 				localPath: path.join(dep.localPath, file),
 			}))
 		)
@@ -1940,7 +1940,7 @@ async function collectFiles(
 	manifestFileIncludes?: string[],
 	readmePath?: string,
 	followSymlinks: boolean = false
-): Promise<DependencyFile[]> {
+): Promise<IListFile[]> {
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
@@ -1992,7 +1992,7 @@ async function collectFiles(
  * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
  * LICENSE.txt can't clash with another added license file.
  */
-async function includeDefaultLicenseFile(allFiles: DependencyFile[], included: DependencyFile[]): Promise<DependencyFile[]> {
+async function includeDefaultLicenseFile(allFiles: IListFile[], included: IListFile[]): Promise<IListFile[]> {
 	if (included.some(file => isDefaultLicenseFile(file.path))) {
 		return included;
 	}
@@ -2434,7 +2434,7 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 	const manifest = await readManifest(cwd);
 	util.patchOptionsWithManifest(options, manifest);
 
-	const files = await listFiles({
+	const files = await listFileEntries({
 		cwd,
 		manifest,
 		useYarn: options.useYarn,
@@ -2449,11 +2449,11 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 	if (options.tree) {
 		const printableFileStructure = await util.generateFileStructureTree(
 			getDefaultPackageName(manifest, options),
-			files.map(f => ({ origin: path.join(cwd, f), tree: f }))
+			files.map(f => ({ origin: f.localPath, tree: f.path }))
 		);
 		console.log(printableFileStructure.join('\n'));
 	} else {
-		console.log(files.join('\n'));
+		console.log(files.map(file => file.path).join('\n'));
 	}
 }
 
@@ -2491,7 +2491,12 @@ export async function printAndValidatePackagedFiles(files: IFile[], cwd: string,
 	// Throw an error if the extension uses the files property in package.json and
 	// the package does not include at least one file for each include pattern
 	else if (manifest.files !== undefined && manifest.files.length > 0 && !options.allowUnusedFilesPattern) {
-		const localPaths = files.map(f => util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path))));
+		const localPaths = files.map(f => {
+			if (f.path.startsWith('extension/node_modules/')) {
+				return util.normalize(path.join(cwd, util.vsixPathToFilePath(f.path)));
+			}
+			return util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path)));
+		});
 		const filesIncludePatterns = splitFilesPatterns(manifest.files).includes.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
 
 		const unusedIncludePatterns = filesIncludePatterns.filter(includePattern => {
