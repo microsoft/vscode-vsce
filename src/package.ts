@@ -2090,11 +2090,18 @@ export async function pack(options: IPackageOptions = {}): Promise<IPackageResul
 }
 
 // The parts of @vscode/vsce-sign that vsce uses. It is an optional dependency, so vsce must build without its types.
+interface IVsceSignResult {
+	readonly code: string;
+	readonly didExecute: boolean;
+	readonly output?: string;
+}
+
 interface IVsceSign {
 	generateManifest(vsixFilePath: string, manifestFilePath?: string): Promise<string>;
-	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<{ readonly code: string; readonly output?: string }>;
+	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<IVsceSignResult>;
 	zip(manifestFilePath: string, signatureFilePath: string, signatureArchiveFilePath?: string): Promise<string>;
 	readonly ExtensionSignatureVerificationCode: { readonly Success: string };
+	readonly ExtensionSignatureVerificationResult: new (...args: any[]) => IVsceSignResult;
 }
 
 // Load @vscode/vsce-sign only when signing, so everything else works without it.
@@ -2136,6 +2143,33 @@ export async function signPackage(packageFile: string, signTool: string): Promis
 	return createSignatureArchive(manifestFile, signatureFile, signatureZip);
 }
 
+// vsce-sign's install script puts its binary in place, and package managers can block that script.
+// A missing binary surfaces as an ENOENT result that was never executed, either rejected or returned.
+function isVsceSignBinaryMissing(vsceSign: IVsceSign, result: unknown): boolean {
+	return result instanceof vsceSign.ExtensionSignatureVerificationResult && !result.didExecute && result.code === 'ENOENT';
+}
+
+const vsceSignBinaryMissingMessage = `The @vscode/vsce-sign binary is missing, most likely because your package manager blocked its install script. Signing needs it.
+Allow the install script for @vscode/vsce-sign:
+  npm project:       npm approve-scripts @vscode/vsce-sign && npm rebuild @vscode/vsce-sign
+  npm global or npx: add --allow-scripts=@vscode/vsce-sign to your "npm install -g" or "npx" command
+  pnpm:              pnpm approve-builds, then select @vscode/vsce-sign
+See https://github.com/microsoft/vscode-vsce#signing`;
+
+async function runVsceSign<T>(task: (vsceSign: IVsceSign) => Promise<T>): Promise<T> {
+	const vsceSign = loadVsceSign();
+	let result: T;
+	try {
+		result = await task(vsceSign);
+	} catch (err) {
+		throw isVsceSignBinaryMissing(vsceSign, err) ? new Error(vsceSignBinaryMissingMessage) : err;
+	}
+	if (isVsceSignBinaryMissing(vsceSign, result)) {
+		throw new Error(vsceSignBinaryMissingMessage);
+	}
+	return result;
+}
+
 // Generate the signature manifest file
 export async function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
 	if (!outputFile) {
@@ -2143,14 +2177,14 @@ export async function generateManifest(packageFile: string, outputFile?: string)
 		const packageName = path.basename(packageFile, '.vsix');
 		outputFile = path.join(packageFolder, `${packageName}.manifest`);
 	}
-	return loadVsceSign().generateManifest(packageFile, outputFile);
+	return runVsceSign(vsceSign => vsceSign.generateManifest(packageFile, outputFile));
 }
 
 export async function verifySignature(packageFile: string, manifestFile: string, signatureFile: string): Promise<void> {
 	const vsceSign = loadVsceSign();
 	const sigzipPath = await createSignatureArchive(manifestFile, signatureFile);
 	try {
-		const result = await vsceSign.verify(packageFile, sigzipPath, true);
+		const result = await runVsceSign(vsceSign => vsceSign.verify(packageFile, sigzipPath, true));
 		console.log(`Signature verification result: ${result.code}`);
 		if (result.output) {
 			console.log(result.output)
@@ -2165,7 +2199,7 @@ export async function verifySignature(packageFile: string, manifestFile: string,
 
 // Create a signature zip file containing the manifest and signature file
 export async function createSignatureArchive(manifestFile: string, signatureFile: string, outputFile?: string): Promise<string> {
-	return loadVsceSign().zip(manifestFile, signatureFile, outputFile)
+	return runVsceSign(vsceSign => vsceSign.zip(manifestFile, signatureFile, outputFile));
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
