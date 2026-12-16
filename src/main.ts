@@ -58,17 +58,25 @@ function main(task: Promise<any>): void {
 
 const ValidTargets = [...Targets].join(', ');
 
+function withPackageManager(command: Command): Command {
+	return command
+		.option('--yarn', 'Use Yarn (auto-detected from yarn.lock or .yarnrc)')
+		.option('--no-yarn', 'Use npm instead of Yarn')
+		.option('--pnpm', 'Use pnpm (auto-detected from pnpm-lock.yaml or a pnpm workspace)')
+		.option('--no-pnpm', 'Disable pnpm detection')
+		// Keep the default undefined so package.json can supply it.
+		.option('--dependencies', 'Enable dependency detection via npm, Yarn or pnpm', undefined)
+		.option('--no-dependencies', 'Disable dependency detection via npm, Yarn or pnpm', undefined);
+}
+
 module.exports = function (argv: string[]): void {
 	const program = new Command();
 
 	program.version(pkg.version).usage('<command>');
 
-	program
-		.command('ls')
+	withPackageManager(program.command('ls'))
 		.description('Lists all the files that will be published/packaged')
 		.option('--tree', 'Prints the files in a tree format', false)
-		.option('--yarn', 'Use yarn instead of npm (default inferred from presence of yarn.lock or .yarnrc)')
-		.option('--no-yarn', 'Use npm instead of yarn (default inferred from absence of yarn.lock or .yarnrc)')
 		.option<string[]>(
 			'--packagedDependencies <path>',
 			'Select packages that should be published only (includes dependencies)',
@@ -76,17 +84,13 @@ module.exports = function (argv: string[]): void {
 			undefined
 		)
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
-		// default must remain undefined for dependencies or we will fail to load defaults from package.json
-		.option('--dependencies', 'Enable dependency detection via npm or yarn', undefined)
-		.option('--no-dependencies', 'Disable dependency detection via npm or yarn', undefined)
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--follow-symlinks', 'Recurse into symlinked directories instead of treating them as files')
-		.action(({ tree, yarn, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }) =>
-			main(ls({ tree, useYarn: yarn, dependencyEntryPoints: packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
+		.action(({ tree, yarn, pnpm, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }) =>
+			main(ls({ tree, useYarn: yarn, usePnpm: pnpm, dependencyEntryPoints: packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
 		);
 
-	program
-		.command('package [version]')
+	withPackageManager(program.command('package [version]'))
 		.alias('pack')
 		.description('Packages an extension')
 		.option('-o, --out <path>', 'Output .vsix extension file to <path> location (defaults to <name>-<version>.vsix)')
@@ -94,10 +98,10 @@ module.exports = function (argv: string[]): void {
 		.option('--ignore-other-target-folders', `Ignore other target folders. Valid only when --target <target> is provided.`)
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--changelog-path <path>', 'Path to CHANGELOG file (defaults to CHANGELOG.md)')
-		.option('-m, --message <commit message>', 'Commit message used when calling `npm version`.')
+		.option('-m, --message <commit message>', 'Commit message used when calling `npm version` or `pnpm version`.')
 		.option(
 			'--no-git-tag-version',
-			'Do not create a version commit and tag when calling `npm version`. Valid only when [version] is provided.'
+			'Do not create a version commit and tag when bumping the version. Valid only when [version] is provided.'
 		)
 		.option('--no-update-package-json', 'Do not update `package.json`. Valid only when [version] is provided.')
 		.option(
@@ -111,14 +115,9 @@ module.exports = function (argv: string[]): void {
 		.option('--no-rewrite-relative-links', 'Skip rewriting relative links.')
 		.option('--baseContentUrl <url>', 'Prepend all relative links in README.md with the specified URL.')
 		.option('--baseImagesUrl <url>', 'Prepend all relative image links in README.md with the specified URL.')
-		.option('--yarn', 'Use yarn instead of npm (default inferred from presence of yarn.lock or .yarnrc)')
-		.option('--no-yarn', 'Use npm instead of yarn (default inferred from absence of yarn.lock or .yarnrc)')
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
 		.option('--no-gitHubIssueLinking', 'Disable automatic expansion of GitHub-style issue syntax into links')
 		.option('--no-gitLabIssueLinking', 'Disable automatic expansion of GitLab-style issue syntax into links')
-		// default must remain undefined for dependencies or we will fail to load defaults from package.json
-		.option('--dependencies', 'Enable dependency detection via npm or yarn', undefined)
-		.option('--no-dependencies', 'Disable dependency detection via npm or yarn', undefined)
 		.option('--pre-release', 'Mark this package as a pre-release')
 		.option('--allow-star-activation', 'Allow using * in activation events')
 		.option('--allow-missing-repository', 'Allow missing a repository URL in package.json')
@@ -147,6 +146,7 @@ module.exports = function (argv: string[]): void {
 					baseContentUrl,
 					baseImagesUrl,
 					yarn,
+					pnpm,
 					ignoreFile,
 					gitHubIssueLinking,
 					gitLabIssueLinking,
@@ -180,6 +180,7 @@ module.exports = function (argv: string[]): void {
 						baseContentUrl,
 						baseImagesUrl,
 						useYarn: yarn,
+						usePnpm: pnpm,
 						ignoreFile,
 						gitHubIssueLinking,
 						gitLabIssueLinking,
@@ -198,8 +199,7 @@ module.exports = function (argv: string[]): void {
 				)
 		);
 
-	program
-		.command('publish [version]')
+	withPackageManager(program.command('publish [version]'))
 		.description('Publishes an extension')
 		.option(
 			'-p, --pat <token>',
@@ -215,10 +215,10 @@ module.exports = function (argv: string[]): void {
 		.option('--ignore-other-target-folders', `Ignore other target folders. Valid only when --target <target> is provided.`)
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--changelog-path <path>', 'Path to CHANGELOG file (defaults to CHANGELOG.md)')
-		.option('-m, --message <commit message>', 'Commit message used when calling `npm version`.')
+		.option('-m, --message <commit message>', 'Commit message used when calling `npm version` or `pnpm version`.')
 		.option(
 			'--no-git-tag-version',
-			'Do not create a version commit and tag when calling `npm version`. Valid only when [version] is provided.'
+			'Do not create a version commit and tag when bumping the version. Valid only when [version] is provided.'
 		)
 		.option('--no-update-package-json', 'Do not update `package.json`. Valid only when [version] is provided.')
 		.option('-i, --packagePath <paths...>', 'Publish the provided VSIX packages.')
@@ -236,8 +236,6 @@ module.exports = function (argv: string[]): void {
 		)
 		.option('--baseContentUrl <url>', 'Prepend all relative links in README.md with the specified URL.')
 		.option('--baseImagesUrl <url>', 'Prepend all relative image links in README.md with the specified URL.')
-		.option('--yarn', 'Use yarn instead of npm (default inferred from presence of yarn.lock or .yarnrc)')
-		.option('--no-yarn', 'Use npm instead of yarn (default inferred from absence of yarn.lock or .yarnrc)')
 		.option('--no-verify', 'Allow all proposed APIs (deprecated: use --allow-all-proposed-apis instead)')
 		.addOption(new Option('--noVerify', 'Allow all proposed APIs (deprecated: use --allow-all-proposed-apis instead)').hideHelp(true))
 		.option('--allow-proposed-apis <apis...>', 'Allow specific proposed APIs')
@@ -246,9 +244,6 @@ module.exports = function (argv: string[]): void {
 		.option('--allow-package-all-secrets', 'Allow to package all kinds of secrets')
 		.option('--allow-package-env-file', 'Allow packaging .env files')
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
-		// default must remain undefined for dependencies or we will fail to load defaults from package.json
-		.option('--dependencies', 'Enable dependency detection via npm or yarn', undefined)
-		.option('--no-dependencies', 'Disable dependency detection via npm or yarn', undefined)
 		.option('--pre-release', 'Mark this package as a pre-release')
 		.option('--allow-star-activation', 'Allow using * in activation events')
 		.option('--allow-missing-repository', 'Allow missing a repository URL in package.json')
@@ -279,6 +274,7 @@ module.exports = function (argv: string[]): void {
 					baseContentUrl,
 					baseImagesUrl,
 					yarn,
+					pnpm,
 					verify,
 					noVerify,
 					allowProposedApis,
@@ -320,6 +316,7 @@ module.exports = function (argv: string[]): void {
 						baseContentUrl,
 						baseImagesUrl,
 						useYarn: yarn,
+						usePnpm: pnpm,
 						noVerify: noVerify || !verify,
 						allowProposedApis,
 						allowAllProposedApis,

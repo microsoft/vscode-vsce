@@ -24,6 +24,7 @@ export enum PackageManager {
 	Npm,
 	Yarn,
 	None,
+	Pnpm,
 }
 
 /**
@@ -81,10 +82,12 @@ export function publish(options: IPublishOptions = {}): Promise<any> {
  * @public
  */
 export function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
+	const dependencies = options.packageManager !== PackageManager.None;
 	return _listFiles({
 		...options,
-		useYarn: options.packageManager === PackageManager.Yarn,
-		dependencies: options.packageManager !== PackageManager.None,
+		useYarn: dependencies ? options.packageManager === PackageManager.Yarn : undefined,
+		usePnpm: dependencies ? options.packageManager === PackageManager.Pnpm : undefined,
+		dependencies,
 	});
 }
 

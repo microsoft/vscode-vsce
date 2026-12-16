@@ -2,8 +2,10 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as cp from 'child_process';
 import { promisify } from 'util';
-import { CancellationToken, log, nonnull } from './util';
+import { CancellationToken, nonnull } from './util';
 import { parsePackageSpec } from './packageSpec';
+import type { PackagedFolder, PackageManagerName } from './packageManager';
+import { getPnpmDependencies } from './pnpm';
 
 const exists = (file: string) =>
 	fs.promises.stat(file).then(
@@ -72,12 +74,6 @@ interface NpmListNode {
 	readonly peerDependencies?: Record<string, string>;
 	/** The installed dependencies, listed only where `npm list` first reaches the package. */
 	readonly dependencies?: Record<string, NpmListNode>;
-}
-
-/** A folder whose packages are packaged under `packagedPath`. */
-interface PackagedFolder {
-	readonly realPath: string;
-	readonly packagedPath: string;
 }
 
 // Unlike `fs.promises.realpath`, this resolves only links, the way npm does
@@ -338,32 +334,19 @@ async function getYarnDependencies(cwd: string, packagedDependencies?: string[])
 	return [...result];
 }
 
-export async function detectYarn(cwd: string): Promise<boolean> {
-	for (const name of ['yarn.lock', '.yarnrc', '.yarnrc.yaml', '.pnp.cjs', '.yarn']) {
-		if (await exists(path.join(cwd, name))) {
-			if (!process.env['VSCE_TESTS']) {
-				log.info(
-					`Detected presence of ${name}. Using 'yarn' instead of 'npm' (to override this pass '--no-yarn' on the command line).`
-				);
-			}
-			return true;
-		}
-	}
-	return false;
-}
-
 export async function getDependencies(
 	cwd: string,
-	dependencies: 'npm' | 'yarn' | 'none' | undefined,
+	manager: PackageManagerName,
+	includeDependencies: boolean,
 	packagedDependencies?: string[]
-): Promise<string[]> {
-	if (dependencies === 'none') {
-		return [cwd];
-	} else if (dependencies === 'yarn' || (dependencies === undefined && (await detectYarn(cwd)))) {
-		return await getYarnDependencies(cwd, packagedDependencies);
-	} else {
-		return await getNpmDependencies(cwd);
+): Promise<PackagedFolder[]> {
+	if (manager === 'pnpm') {
+		return getPnpmDependencies(cwd, includeDependencies ? packagedDependencies : []);
 	}
+	const folders = !includeDependencies ? [cwd]
+		: manager === 'yarn' ? await getYarnDependencies(cwd, packagedDependencies)
+		: await getNpmDependencies(cwd);
+	return folders.map(folder => ({ realPath: folder, packagedPath: folder }));
 }
 
 export function getLatestVersion(name: string, cancellationToken?: CancellationToken): Promise<string> {
