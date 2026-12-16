@@ -260,7 +260,9 @@ export async function runPnpm(cwd: string, args: string[], stdio: 'pipe' | 'inhe
 }
 
 export async function getPnpmDependencies(cwd: string, packagedDependencies?: string[]): Promise<DependencyPath[]> {
-	const stdout = await runPnpm(cwd, ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.']);
+	// pnpm matches `--filter .` against real workspace paths, not Windows short names like RUNNER~1.
+	const projectDir = await fs.promises.realpath(cwd);
+	const stdout = await runPnpm(projectDir, ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.']);
 	const [root, ...dependencies] = getPnpmDependencyPaths(
 		JSON.parse(stdout),
 		packagedDependencies,
