@@ -2,8 +2,10 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as cp from 'child_process';
 import { promisify } from 'util';
-import { CancellationToken, log, nonnull } from './util';
+import { CancellationToken, nonnull } from './util';
 import { parsePackageSpec } from './packageSpec';
+import type { IDependencyFolder, PackageManagerName } from './packageManager';
+import { getPnpmDependencies } from './pnpm';
 
 const exists = (file: string) =>
 	fs.promises.stat(file).then(
@@ -338,26 +340,6 @@ async function getYarnDependencies(cwd: string, packagedDependencies?: string[])
 	return [...result];
 }
 
-export async function detectYarn(cwd: string): Promise<boolean> {
-	for (const name of ['yarn.lock', '.yarnrc', '.yarnrc.yaml', '.pnp.cjs', '.yarn']) {
-		if (await exists(path.join(cwd, name))) {
-			if (!process.env['VSCE_TESTS']) {
-				log.info(
-					`Detected presence of ${name}. Using 'yarn' instead of 'npm' (to override this pass '--no-yarn' on the command line).`
-				);
-			}
-			return true;
-		}
-	}
-	return false;
-}
-
-export interface IDependencyFolder {
-	readonly dir: string;
-	/** Where `dir` goes inside the extension folder of the package. */
-	readonly prefix: string;
-}
-
 function isInside(folder: string, file: string): boolean {
 	const relative = path.relative(folder, file);
 	return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
@@ -480,16 +462,20 @@ export async function getDependencyFolders(cwd: string, dirs: string[]): Promise
 
 export async function getDependencies(
 	cwd: string,
-	dependencies: 'npm' | 'yarn' | 'none' | undefined,
+	manager: PackageManagerName,
+	includeDependencies: boolean,
 	packagedDependencies?: string[]
 ): Promise<IDependencyFolder[]> {
-	if (dependencies === 'none') {
-		return [{ dir: cwd, prefix: '' }];
-	} else if (dependencies === 'yarn' || (dependencies === undefined && (await detectYarn(cwd)))) {
-		return await getDependencyFolders(cwd, await getYarnDependencies(cwd, packagedDependencies));
-	} else {
-		return await getDependencyFolders(cwd, await getNpmDependencies(cwd));
+	if (manager === 'pnpm') {
+		return getPnpmDependencies(cwd, includeDependencies ? packagedDependencies : []);
 	}
+	if (!includeDependencies) {
+		return [{ dir: cwd, prefix: '' }];
+	}
+	const folders = manager === 'yarn'
+		? await getYarnDependencies(cwd, packagedDependencies)
+		: await getNpmDependencies(cwd);
+	return getDependencyFolders(cwd, folders);
 }
 
 export function getLatestVersion(name: string, cancellationToken?: CancellationToken): Promise<string> {

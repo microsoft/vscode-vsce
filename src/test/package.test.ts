@@ -24,6 +24,7 @@ import {
 	listFiles,
 } from '../package';
 import { createVSIX } from '../api';
+import { runVsce } from './cli';
 import { ManifestPackage } from '../manifest';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -4451,6 +4452,12 @@ describe('ls', function () {
 		assert.deepStrictEqual(await listedFiles(), ['.customignore', 'README.md', 'package.json']);
 	});
 
+	it('should use vsce.pnpm unless a package manager is selected explicitly', async () => {
+		createExtension({ dependencies: { 'pnpm-missing': '*' }, vsce: { pnpm: true } });
+		await assert.rejects(listedFiles(), /Missing dependency 'pnpm-missing'.*pnpm install/);
+		await assert.rejects(listedFiles({ useYarn: false }), /npm list --production/);
+	});
+
 	it('should use vsce.dependencyEntryPoints from package.json like package does', async () => {
 		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
 		const manifest = await readManifest(cwd);
@@ -4474,16 +4481,18 @@ describe('ls', function () {
 		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), false);
 	});
 
-	it('should map the --packagedDependencies flag to the package option', () => {
-		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
-		const main = path.join(__dirname, '..', 'main');
-		const result = spawnSync(process.execPath, ['-r', require.resolve('ts-node/register'), '-e', `require(${JSON.stringify(main)})(['node', 'vsce', ...process.argv.slice(1)])`, 'ls', '--packagedDependencies', 'which'], {
-			cwd,
-			encoding: 'utf8',
-			env: { ...process.env, TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json'), TS_NODE_TRANSPILE_ONLY: 'true' },
+	it('should prefer --pnpm over a configured Yarn project', async () => {
+		createExtension({ dependencies: { 'pnpm-missing': '*' }, vsce: { yarn: true } });
+		await assert.rejects(runVsce(cwd, ['ls', '--pnpm']), (err: { code: number; stdout: string; stderr: string }) => {
+			assert.strictEqual(err.code, 1);
+			assert.match(err.stderr + err.stdout, /Missing dependency 'pnpm-missing'.*pnpm install/);
+			return true;
 		});
+	});
 
-		assert.strictEqual(result.status, 0, result.stderr);
-		assert.deepStrictEqual(packagedModules(result.stdout.split('\n')), ['isexe', 'which']);
+	it('should map the --packagedDependencies flag to the package option', async () => {
+		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
+		const { stdout } = await runVsce(cwd, ['ls', '--packagedDependencies', 'which']);
+		assert.deepStrictEqual(packagedModules(stdout.split('\n')), ['isexe', 'which']);
 	});
 });

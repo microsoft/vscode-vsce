@@ -103,6 +103,7 @@ export interface ManifestPackage {
 	browser?: string;
 	repository?: string | { type?: string; url?: string; directory?: string };
 	scripts?: { [name: string]: string };
+	packageManager?: string;
 	dependencies?: { [name: string]: string };
 	devDependencies?: { [name: string]: string };
 	private?: boolean;
