@@ -3253,7 +3253,71 @@ describe('MarkdownProcessor', () => {
 		const processor = new ReadmeProcessor(manifest, {});
 		const readme = { path: 'extension/readme.md', contents };
 
-		await throws(() => processor.onFile(readme));
+		await assert.rejects(processor.onFile(readme), /SVG data URLs are not allowed/);
+	});
+
+	it('should not rewrite Markdown image data URLs, issue #1196', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+		const contents = `![dot](${dataUrl})\n\n![shot](images/shot.png)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		const actual = await read(await processor.onFile(readme));
+		assert.strictEqual(
+			actual,
+			`![dot](${dataUrl})\n\n![shot](https://github.com/username/repository/raw/HEAD/images/shot.png)`
+		);
+	});
+
+	it('should allow Markdown image data URLs without a repository, issue #1196', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+		};
+		const contents = `![dot](data:image/png;base64,iVBORw0KGgo=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		assert.strictEqual(await read(await processor.onFile(readme)), contents);
+	});
+
+	it('should prevent SVG data urls in Markdown images', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const contents = `![icon](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		await assert.rejects(processor.onFile(readme), /SVG data URLs are not allowed/);
+	});
+
+	it('should prevent non-image data urls in Markdown images', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const contents = `![page](data:text/html;base64,PGgxPmhpPC9oMT4=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		await assert.rejects(processor.onFile(readme), /must come from an HTTPS source/);
 	});
 
 	it('should allow img tags spanning across lines, issue #904', async () => {
