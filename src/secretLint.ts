@@ -7,7 +7,6 @@ import type {
 	SecretLintCoreResult,
 	SecretLintRuleCreator
 } from "@secretlint/types";
-import { log } from "./util";
 import { privateKeyRule } from "./secretLintPrivateKeyRule";
 
 interface SecretLintFinding {
@@ -166,8 +165,7 @@ export async function lintFiles(
 			})
 		);
 	} catch (error) {
-		log.error('Error occurred while scanning secrets (files):', error);
-		process.exit(1);
+		throw new Error(`Error occurred while scanning secrets (files): ${error instanceof Error ? error.message : error}`, { cause: error });
 	}
 
 	return parseResult(results);
@@ -198,8 +196,7 @@ export async function lintText(
 			}
 		});
 	} catch (error) {
-		log.error('Error occurred while scanning secrets (content):', error);
-		process.exit(1);
+		throw new Error(`Error occurred while scanning secrets (content): ${error instanceof Error ? error.message : error}`, { cause: error });
 	}
 	return parseResult([result]);
 }
