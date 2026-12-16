@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as semver from 'semver';
 import { ExtensionQueryFlags, PublishedExtension } from 'azure-devops-node-api/interfaces/GalleryInterfaces';
-import { pack, readManifest, versionBump, prepublish, signPackage, createSignatureArchive } from './package';
+import { pack, readManifest, versionBump, prepublish, signPackage, createSignatureArchive, loadVsceSign } from './package';
 import { getPublisher } from './store';
 import { getGalleryAPI, read, getPublishedUrl, log, getHubUrl, patchOptionsWithManifest } from './util';
 import { ManifestPackage, ManifestPublish } from './manifest';
@@ -123,6 +123,11 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 			}
 		}
 
+		if (options.signTool && options.packagePath.some((_, index) => !options.sigzipPath?.[index])) {
+			// Fail before uploading any package if one of them needs signing and signing can't work.
+			loadVsceSign();
+		}
+
 		for (let index = 0; index < options.packagePath.length; index++) {
 			const packagePath = options.packagePath[index];
 			const vsix = await readVSIXPackage(packagePath);
@@ -171,6 +176,11 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 		const cwd = options.cwd || process.cwd();
 		const manifest = await readManifest(cwd);
 		patchOptionsWithManifest(options, manifest);
+
+		if (options.signTool) {
+			// Fail before running scripts or bumping the version if signing can't work.
+			loadVsceSign();
+		}
 
 		// Validate marketplace requirements before prepublish to avoid unnecessary work
 		validateManifestForPublishing(manifest, options);
