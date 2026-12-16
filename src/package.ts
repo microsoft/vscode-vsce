@@ -32,6 +32,14 @@ import { parsePackageSpec } from './packageSpec';
 
 const minimatchOptions: MinimatchOptions = { dot: true };
 
+/**
+ * Whether a path relative to the extension root is a license file that vsce
+ * picks up when package.json does not point to one with "SEE LICENSE IN".
+ */
+function isDefaultLicenseFile(filePath: string): boolean {
+	return /^licen[cs]e(\.(md|txt))?$/i.test(filePath);
+}
+
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
@@ -1066,7 +1074,7 @@ export class LicenseProcessor extends BaseProcessor {
 
 		if (!match || !match[1]) {
 			this.expectedLicenseName = 'LICENSE, LICENSE.md, or LICENSE.txt';
-			this.filter = name => /^extension\/licen[cs]e(\.(md|txt))?$/i.test(name);
+			this.filter = name => name.startsWith('extension/') && isDefaultLicenseFile(util.vsixPathToFilePath(name));
 		} else {
 			this.expectedLicenseName = match[1];
 			const regexp = new RegExp(`^${util.filePathToVsixPath(match[1])}$`);
@@ -1776,22 +1784,26 @@ function collectFiles(
 
 	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(files => {
 		files = files.filter(f => !/\r$/m.test(f));
+		let usesManifestFileIncludes = false;
 
 		return (
 			fs.promises
 				.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
-				.catch<string>(err =>
-					err.code !== 'ENOENT' ?
-						Promise.reject(err) :
-						ignoreFile ?
-							Promise.reject(err) :
-							// No .vscodeignore file exists
-							manifestFileIncludes ?
-								// include all files in manifestFileIncludes and ignore the rest
-								Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
-								// "files" property not used in package.json
-								Promise.resolve('')
-				)
+				.catch<string>(err => {
+					if (err.code !== 'ENOENT' || ignoreFile) {
+						return Promise.reject(err);
+					}
+
+					// No .vscodeignore file exists
+					if (!manifestFileIncludes) {
+						// "files" property not used in package.json
+						return '';
+					}
+
+					// include all files in manifestFileIncludes and ignore the rest
+					usesManifestFileIncludes = true;
+					return manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r');
+				})
 
 				// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
 				.then(rawIgnore =>
@@ -1828,8 +1840,33 @@ function collectFiles(
 							negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
 					)
 				)
+
+				// Like npm, package the license file even when the "files" property doesn't list it
+				.then(included => (usesManifestFileIncludes ? includeDefaultLicenseFile(cwd, files, included) : included))
 		);
 	});
+}
+
+/**
+ * Adds a root license file to the files that a package.json "files" allowlist selected, unless the
+ * allowlist already selected one. Only one regular file is added, picked by name so the result is
+ * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
+ * LICENSE.txt can't clash with another added license file.
+ */
+async function includeDefaultLicenseFile(cwd: string, allFiles: string[], included: string[]): Promise<string[]> {
+	if (included.some(isDefaultLicenseFile)) {
+		return included;
+	}
+
+	for (const file of allFiles.filter(isDefaultLicenseFile).sort()) {
+		const stat = await fs.promises.stat(path.join(cwd, file)).catch(() => undefined);
+
+		if (stat?.isFile()) {
+			return [...included, file];
+		}
+	}
+
+	return included;
 }
 
 export function processFiles(processors: IProcessor[], files: IFile[]): Promise<IFile[]> {

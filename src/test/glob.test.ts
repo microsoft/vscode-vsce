@@ -574,6 +574,9 @@ describe('glob: .vscodeignore rules', function () {
 	it('should support un-ignoring a default ignored file', () =>
 		ignoreTest('!webpack.config.js\n', { 'webpack.config.js': '' }, ['package.json', 'webpack.config.js']));
 
+	it('should ignore the root license file when listed', () =>
+		ignoreTest('LICENSE\n', { LICENSE: '', 'src/a.js': '' }, ['package.json', 'src/a.js']));
+
 	it('should ignore the ignore file itself', () =>
 		ignoreTest('nothing\n', {}, ['package.json']));
 
@@ -679,6 +682,72 @@ describe('glob: package.json files property', function () {
 
 	it('should include nothing extra when the list is empty', () =>
 		filesTest([], { 'src/a.js': '', 'README.md': '' }, ['package.json', 'README.md']));
+
+	for (const license of ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'licence', 'License.MD', 'LICENCE.TXT']) {
+		it(`should include an unlisted root ${license} file`, () =>
+			filesTest(['src'], { 'src/a.js': '', [license]: '' }, ['package.json', license, 'src/a.js']));
+	}
+
+	it('should keep a listed license file instead of adding another root license file', () =>
+		filesTest(['src', 'LICENSE.md'], { 'src/a.js': '', LICENSE: '', 'LICENSE.md': '' }, [
+			'package.json',
+			'LICENSE.md',
+			'src/a.js',
+		]));
+
+	it('should add only the first by name of several unlisted root license files', () =>
+		filesTest(['src'], { 'src/a.js': '', 'LICENSE.txt': '', LICENSE: '', 'LICENSE.md': '' }, [
+			'LICENSE',
+			'package.json',
+			'src/a.js',
+		]));
+
+	it('should not add a root license symlink that does not point to a file', async function () {
+		const cwd = createExtension({ 'src/a.js': '', 'real/LICENSE': '' }, { manifest: { ...defaultManifest, files: ['src'] } });
+
+		if (
+			!createSymlink(path.join(cwd, 'missing'), path.join(cwd, 'LICENSE'), 'file') ||
+			!createSymlink(path.join(cwd, 'real'), path.join(cwd, 'LICENSE.md'), 'junction')
+		) {
+			this.skip();
+		}
+
+		assert.deepStrictEqual(await list(cwd), ['package.json', 'src/a.js']);
+	});
+
+	it('should add a root license symlink that points to a file', async function () {
+		const cwd = createExtension({ 'src/a.js': '', 'real/LICENSE': '' }, { manifest: { ...defaultManifest, files: ['src'] } });
+
+		if (!createSymlink(path.join(cwd, 'real', 'LICENSE'), path.join(cwd, 'LICENSE'), 'file')) {
+			this.skip();
+		}
+
+		assert.deepStrictEqual(await list(cwd), ['LICENSE', 'package.json', 'src/a.js']);
+	});
+
+	it('should not include unlisted files that are not root license files', () =>
+		filesTest(
+			['src'],
+			{
+				'src/a.js': '',
+				'LICENSE-MIT': '',
+				'LICENSE.rst': '',
+				'license.md.bak': '',
+				COPYING: '',
+				'docs/LICENSE': '',
+				'LICENSES/MIT.txt': '',
+			},
+			['package.json', 'src/a.js']
+		));
+
+	it('should not include an unlisted "SEE LICENSE IN" file', async () => {
+		const cwd = createExtension(
+			{ 'src/a.js': '', 'EULA.txt': '' },
+			{ manifest: { ...defaultManifest, license: 'SEE LICENSE IN EULA.txt', files: ['src'] } }
+		);
+
+		assert.deepStrictEqual(await list(cwd), ['package.json', 'src/a.js']);
+	});
 
 	it('should be ignored when a .vscodeignore file exists', async () => {
 		const cwd = createExtension(
