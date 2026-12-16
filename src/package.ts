@@ -1776,25 +1776,12 @@ function collectFiles(
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(files => {
+	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(async files => {
 		files = files.filter(f => !/\r$/m.test(f));
+		const { rawIgnore, filesExcludes } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
 
 		return (
-			fs.promises
-				.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
-				.catch<string>(err =>
-					err.code !== 'ENOENT' ?
-						Promise.reject(err) :
-						ignoreFile ?
-							Promise.reject(err) :
-							// No .vscodeignore file exists
-							manifestFileIncludes ?
-								// include all files in manifestFileIncludes and ignore the rest
-								Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
-								// "files" property not used in package.json
-								Promise.resolve('')
-				)
-
+			Promise.resolve(rawIgnore)
 				// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
 				.then(rawIgnore =>
 					rawIgnore
@@ -1805,10 +1792,7 @@ function collectFiles(
 				)
 
 				// Add '/**' to possible folder names
-				.then(ignore => [
-					...ignore,
-					...ignore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
-				])
+				.then(ignore => [...ignore, ...ignore.flatMap(i => getFolderContentsPattern(i) ?? [])])
 
 				// Combine with default ignore list
 				.then(ignore => [...defaultIgnore, ...ignore, ...notIgnored])
@@ -1830,8 +1814,83 @@ function collectFiles(
 							negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
 					)
 				)
+
+				// Remove files matching the exclude patterns of the "files" property, except for mandatory files
+				.then(files => {
+					if (filesExcludes.length === 0) {
+						return files;
+					}
+
+					const excludes = [...filesExcludes, ...filesExcludes.flatMap(e => getFolderContentsPattern(e) ?? [])];
+					return files.filter(
+						f =>
+							!excludes.some(e => minimatch(f, e, minimatchOptions)) ||
+							notIgnored.some(n => minimatch(f, n.slice(1), minimatchOptions))
+					);
+				})
 		);
 	});
+}
+
+/**
+ * Reads the ignore rules from the .vscodeignore file (or `ignoreFile`). When there is none, derives
+ * them from the "files" property of package.json: everything is ignored except the include patterns.
+ * `filesExcludes` holds the exclude patterns of the "files" property, which must be applied last.
+ */
+async function readIgnoreRules(
+	cwd: string,
+	ignoreFile: string | undefined,
+	manifestFiles: string[] | undefined
+): Promise<{ rawIgnore: string; filesExcludes: string[] }> {
+	try {
+		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [] };
+	} catch (err: any) {
+		if (err.code !== 'ENOENT' || ignoreFile) {
+			throw err;
+		}
+	}
+
+	// No .vscodeignore file exists and "files" property not used in package.json
+	if (!manifestFiles) {
+		return { rawIgnore: '', filesExcludes: [] };
+	}
+
+	const { includes, excludes } = splitFilesPatterns(manifestFiles);
+	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes };
+}
+
+/**
+ * Splits the "files" property of package.json into include patterns and exclude patterns.
+ * Exclude patterns start with "!" and remove files matched by the include patterns, regardless
+ * of where they appear in the list. All leading "!" are stripped so that an exclude pattern is
+ * never treated as a minimatch negation.
+ */
+function splitFilesPatterns(patterns: string[]): { includes: string[]; excludes: string[] } {
+	const includes: string[] = [];
+	const excludes: string[] = [];
+
+	for (const pattern of patterns) {
+		const trimmed = pattern.trim();
+		if (trimmed.startsWith('!')) {
+			excludes.push(trimmed.replace(/^!+/, ''));
+		} else {
+			includes.push(pattern);
+		}
+	}
+
+	return { includes, excludes };
+}
+
+/**
+ * Returns a pattern matching the contents of `pattern` when it could name a folder, or
+ * `undefined` when its last segment contains a wildcard.
+ */
+function getFolderContentsPattern(pattern: string): string | undefined {
+	if (/(^|\/)[^/]*\*[^/]*$/.test(pattern)) {
+		return undefined;
+	}
+
+	return /\/$/.test(pattern) ? `${pattern}**` : `${pattern}/**`;
 }
 
 export function processFiles(processors: IProcessor[], files: IFile[]): Promise<IFile[]> {
@@ -2160,18 +2219,18 @@ export async function printAndValidatePackagedFiles(files: IFile[], cwd: string,
 	// the package does not include at least one file for each include pattern
 	else if (manifest.files !== undefined && manifest.files.length > 0 && !options.allowUnusedFilesPattern) {
 		const localPaths = files.map(f => util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path))));
-		const filesIncludePatterns = manifest.files.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
+		const filesIncludePatterns = splitFilesPatterns(manifest.files).includes.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
 
 		const unusedIncludePatterns = filesIncludePatterns.filter(includePattern => {
-			let absoluteIncludePattern = includePattern.absolute;
+			const absoluteIncludePattern = includePattern.absolute;
 			// Check if the pattern provided by the user matches any file in the package
 			if (localPaths.some(localFilePath => minimatch(localFilePath, absoluteIncludePattern, minimatchOptions))) {
 				return false;
 			}
 			// Check if the pattern provided by the user matches any folder in the package
-			if (!/(^|\/)[^/]*\*[^/]*$/.test(absoluteIncludePattern)) {
-				absoluteIncludePattern = (/\/$/.test(absoluteIncludePattern) ? `${absoluteIncludePattern}**` : `${absoluteIncludePattern}/**`);
-				return !localPaths.some(localFilePath => minimatch(localFilePath, absoluteIncludePattern, minimatchOptions));
+			const folderContentsPattern = getFolderContentsPattern(absoluteIncludePattern);
+			if (folderContentsPattern) {
+				return !localPaths.some(localFilePath => minimatch(localFilePath, folderContentsPattern, minimatchOptions));
 			}
 			// Pattern does not match any file or folder
 			return true;
