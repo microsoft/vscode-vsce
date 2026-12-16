@@ -3,6 +3,7 @@ import {
 	collect,
 	toContentTypes,
 	ReadmeProcessor,
+	ChangelogProcessor,
 	read,
 	processFiles,
 	createDefaultProcessors,
@@ -3284,6 +3285,166 @@ describe('MarkdownProcessor', () => {
 		const readme = { path: 'extension/readme.md', contents };
 
 		await throws(() => processor.onFile(readme));
+	});
+
+	describe('repository.directory', () => {
+		const contents = '![demo](media/demo.gif) <img src="./media/hover.gif"> [guide](docs/guide.md) #12';
+
+		async function processMarkdown(
+			repository: ManifestPackage['repository'],
+			options: IPackageOptions = {},
+			markdown = contents,
+			processor: typeof ReadmeProcessor | typeof ChangelogProcessor = ReadmeProcessor
+		): Promise<string> {
+			const manifest = { name: 'test', publisher: 'mocha', version: '0.0.1', engines: Object.create(null), repository };
+			const filePath = processor === ChangelogProcessor ? 'extension/changelog.md' : 'extension/readme.md';
+			const file = await new processor(manifest, options).onFile({ path: filePath, contents: markdown });
+			return read(file);
+		}
+
+		it('should prefix inferred GitHub image and link URLs with the directory', async () => {
+			const actual = await processMarkdown(
+				{ type: 'git', url: 'https://github.com/owner/mono.git', directory: 'clients/vscode' },
+				{ githubBranch: 'main' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://github.com/owner/mono/raw/main/clients/vscode/media/demo.gif) ' +
+				'<img src="https://github.com/owner/mono/raw/main/clients/vscode/media/hover.gif"> ' +
+				'[guide](https://github.com/owner/mono/blob/main/clients/vscode/docs/guide.md) ' +
+				'[#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should prefix inferred GitLab URLs with the directory', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://gitlab.com/group/sub/mono', directory: 'packages/ext' },
+				{ gitlabBranch: 'dev' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://gitlab.com/group/sub/mono/-/raw/dev/packages/ext/media/demo.gif) ' +
+				'<img src="https://gitlab.com/group/sub/mono/-/raw/dev/packages/ext/media/hover.gif"> ' +
+				'[guide](https://gitlab.com/group/sub/mono/-/blob/dev/packages/ext/docs/guide.md) ' +
+				'[#12](https://gitlab.com/group/sub/mono/-/issues/12)'
+			);
+		});
+
+		it('should prefix inferred URLs in the changelog', async () => {
+			const actual = await processMarkdown(
+				{ url: 'github:owner/mono', directory: 'clients/vscode' },
+				{},
+				'![demo](media/demo.gif) [guide](./docs/guide.md)',
+				ChangelogProcessor
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://github.com/owner/mono/raw/HEAD/clients/vscode/media/demo.gif) ' +
+				'[guide](https://github.com/owner/mono/blob/HEAD/clients/vscode/docs/guide.md)'
+			);
+		});
+
+		const directories: [string, string | undefined][] = [
+			['./packages/ext/', 'packages/ext'],
+			['/packages/ext', 'packages/ext'],
+			['packages\\ext', 'packages/ext'],
+			['packages//ext', 'packages/ext'],
+			['other/../packages/ext', 'packages/ext'],
+			['packages/@scope/my ext', 'packages/%40scope/my%20ext'],
+			["c# (new)/it's?/a$b", 'c%23%20%28new%29/it%27s%3F/a%24b'],
+			['', undefined],
+			['.', undefined],
+			['./', undefined],
+			['/', undefined],
+			['..', undefined],
+			['../other', undefined],
+			['packages/../../other', undefined],
+			['/packages/../../other', undefined],
+			['\ud800', undefined],
+		];
+
+		for (const [directory, expected] of directories) {
+			it(`should use ${JSON.stringify(directory)} as ${expected ? JSON.stringify(expected) : 'the repository root'}`, async () => {
+				const actual = await processMarkdown({ url: 'https://github.com/owner/mono', directory }, {}, '![demo](media/demo.gif)');
+				const base = expected ? `https://github.com/owner/mono/raw/HEAD/${expected}` : 'https://github.com/owner/mono/raw/HEAD';
+
+				assert.strictEqual(actual, `![demo](${base}/media/demo.gif)`);
+			});
+		}
+
+		it('should ignore a directory that is not a string', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 42 } as unknown as ManifestPackage['repository'];
+			const actual = await processMarkdown(repository, {}, '![demo](media/demo.gif)');
+
+			assert.strictEqual(actual, '![demo](https://github.com/owner/mono/raw/HEAD/media/demo.gif)');
+		});
+
+		it('should resolve links that leave the directory within the repository', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{},
+				'[docs](../../docs/setup.md) ![logo](../shared/logo.png)'
+			);
+
+			assert.strictEqual(
+				actual,
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md) ' +
+				'![logo](https://github.com/owner/mono/raw/HEAD/clients/shared/logo.png)'
+			);
+		});
+
+		it('should resolve links starting with / against the repository root', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{},
+				'![logo](/media/logo.png) <img src="/media/logo.png"> [docs](/docs/setup.md)'
+			);
+
+			assert.strictEqual(
+				actual,
+				'![logo](https://github.com/owner/mono/raw/HEAD/media/logo.png) ' +
+				'<img src="https://github.com/owner/mono/raw/HEAD/media/logo.png"> ' +
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md)'
+			);
+		});
+
+		it('should not apply the directory to explicit base URLs', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{ baseContentUrl: 'https://example.com/c', baseImagesUrl: 'https://example.com/i' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://example.com/i/media/demo.gif) <img src="https://example.com/i/media/hover.gif"> ' +
+				'[guide](https://example.com/c/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should still apply the directory to links when only baseImagesUrl is given', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
+			const imagesOnly = await processMarkdown(repository, { baseImagesUrl: 'https://example.com/i' });
+
+			assert.strictEqual(
+				imagesOnly,
+				'![demo](https://example.com/i/media/demo.gif) <img src="https://example.com/i/media/hover.gif"> ' +
+				'[guide](https://github.com/owner/mono/blob/HEAD/clients/vscode/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should keep using baseContentUrl for images when only baseContentUrl is given', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
+			const contentOnly = await processMarkdown(repository, { baseContentUrl: 'https://example.com/c' });
+
+			assert.strictEqual(
+				contentOnly,
+				'![demo](https://example.com/c/media/demo.gif) <img src="https://example.com/c/media/hover.gif"> ' +
+				'[guide](https://example.com/c/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
 	});
 });
 

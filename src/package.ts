@@ -747,6 +747,8 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 	private regexp: RegExp;
 	private baseContentUrl: string | undefined;
 	private baseImagesUrl: string | undefined;
+	private contentDirectory: string | undefined;
+	private imagesDirectory: string | undefined;
 	private rewriteRelativeLinks: boolean;
 	private isGitHub: boolean;
 	private isGitLab: boolean;
@@ -768,8 +770,12 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 		this.regexp = new RegExp(`^${util.filePathToVsixPath(filePath)}$`, 'i');
 
 		const guess = this.guessBaseUrls(options.githubBranch || options.gitlabBranch);
+		const directory = guess && this.getRepositoryDirectory();
 		this.baseContentUrl = options.baseContentUrl || (guess && guess.content);
 		this.baseImagesUrl = options.baseImagesUrl || options.baseContentUrl || (guess && guess.images);
+		// repository.directory only applies to the base URLs guessed from the repository
+		this.contentDirectory = options.baseContentUrl ? undefined : directory;
+		this.imagesDirectory = options.baseImagesUrl || options.baseContentUrl ? undefined : directory;
 		this.rewriteRelativeLinks = options.rewriteRelativeLinks ?? true;
 		this.repositoryUrl = guess && guess.repository;
 		this.isGitHub = isGitHubRepository(this.repositoryUrl);
@@ -825,7 +831,8 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return `${isImage}[${title}](${link})`;
 				}
 
-				return `${isImage}[${title}](${urljoin(prefix, path.posix.normalize(link))})`;
+				const directory = isImage ? this.imagesDirectory : this.contentDirectory;
+				return `${isImage}[${title}](${urljoin(prefix, this.toRepositoryPath(link, directory))})`;
 			};
 
 			// Replace Markdown links with urls
@@ -846,7 +853,7 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return all;
 				}
 
-				return all.replace(link, urljoin(prefix, path.posix.normalize(link)));
+				return all.replace(link, urljoin(prefix, this.toRepositoryPath(link, this.imagesDirectory)));
 			});
 
 			if ((this.gitHubIssueLinking && this.isGitHub) || (this.gitLabIssueLinking && this.isGitLab)) {
@@ -1004,6 +1011,32 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 		}
 
 		return undefined;
+	}
+
+	// Like on GitHub and GitLab, relative links resolve against the extension's directory and links starting with '/' against the repository root
+	private toRepositoryPath(link: string, directory: string | undefined): string {
+		return path.posix.normalize(directory && !link.startsWith('/') ? `${directory}/${link}` : link);
+	}
+
+	// npm's repository.directory: the extension's folder inside a monorepo, as an encoded URL path
+	private getRepositoryDirectory(): string | undefined {
+		const repository = this.manifest.repository;
+
+		if (!repository || typeof repository !== 'object' || typeof repository.directory !== 'string' || !repository.directory.isWellFormed()) {
+			return undefined;
+		}
+
+		const directory = path.posix.normalize(repository.directory.replace(/\\/g, '/').replace(/^\/+/, '')).replace(/\/+$/, '');
+
+		if (directory === '.' || directory === '..' || directory.startsWith('../')) {
+			return undefined;
+		}
+
+		// Encode every character that could end the URL or the Markdown around it, such as '#', '?' or ')'
+		return directory
+			.split('/')
+			.map(segment => encodeURIComponent(segment).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
+			.join('/');
 	}
 }
 
