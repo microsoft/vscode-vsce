@@ -17,6 +17,10 @@ Read the [**Documentation**](https://code.visualstudio.com/api/working-with-exte
 
 In order to save credentials safely, this project uses [`@napi-rs/keyring`](https://www.npmjs.com/package/@napi-rs/keyring), which uses the system Secret Service and falls back to the Linux kernel keyring. Setting the `VSCE_STORE=file` environment variable will revert back to the file credential store. Using the `VSCE_PAT` environment variable will also avoid using the system credential store.
 
+### Signing
+
+The signing commands (`generate-manifest`, `verify-signature` and `--sign-tool`) use [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), which is an optional dependency. It is installed by default; if it can't be installed on your platform, or you install with `--omit=optional`, packaging and publishing still work and only the signing commands fail.
+
 ### Upgrading saved PATs
 
 When a command needs a saved Personal Access Token and the publisher has none in the current native credential store, `vsce` checks for that publisher's old `keytar` credential. If one is found in an interactive terminal, it offers:

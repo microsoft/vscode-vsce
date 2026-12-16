@@ -3426,3 +3426,76 @@ describe('writeVsix', function () {
 		}
 	});
 });
+
+describe('@vscode/vsce-sign loading', function () {
+	this.timeout(60_000);
+
+	let testDir: string;
+	let vsixPath: string;
+
+	beforeEach(() => {
+		testDir = fs.mkdtempSync(path.join(fixture(''), 'vsce-test-'));
+		fs.cpSync(fixture('manifestFiles'), testDir, { recursive: true });
+		vsixPath = path.join(testDir, 'test.vsix');
+	});
+
+	afterEach(() => fs.rmSync(testDir, { recursive: true, force: true }));
+
+	// Runs the public API in a fresh Node process where '@vscode/vsce-sign' resolves to `redirect`, then
+	// packages and calls every signing helper. Returns each helper's error message, or 'ok'.
+	function runWithVsceSign(redirect: string): Record<string, string> {
+		const script = `
+			const Module = require('module');
+			const resolve = Module._resolveFilename;
+			Module._resolveFilename = function (request, ...args) {
+				return resolve.call(this, request === '@vscode/vsce-sign' ? ${JSON.stringify(redirect)} : request, ...args);
+			};
+			const api = require(${JSON.stringify(path.join(__dirname, '..', 'api'))});
+			const sign = require(${JSON.stringify(path.join(__dirname, '..', 'package'))});
+			const vsix = ${JSON.stringify(vsixPath)};
+			(async () => {
+				await api.createVSIX({ cwd: ${JSON.stringify(testDir)}, packagePath: vsix, allowMissingRepository: true });
+				const calls = {
+					generateManifest: () => sign.generateManifest(vsix),
+					createSignatureArchive: () => sign.createSignatureArchive(vsix, vsix),
+					verifySignature: () => sign.verifySignature(vsix, vsix, vsix),
+					signPackage: () => sign.signPackage(vsix, vsix),
+				};
+				const results = {};
+				for (const [name, call] of Object.entries(calls)) {
+					results[name] = await call().then(() => 'ok', err => err.message);
+				}
+				console.log('RESULTS' + JSON.stringify(results));
+			})().catch(err => { console.error(err); process.exit(1); });
+		`;
+
+		const result = spawnSync(process.execPath, ['-r', 'ts-node/register', '-e', script], {
+			cwd: testDir,
+			encoding: 'utf-8',
+			env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json') },
+		});
+
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.ok(fs.existsSync(vsixPath), 'the package should be created');
+		return JSON.parse(result.stdout.split('RESULTS')[1]);
+	}
+
+	it('should package without it, and fail only when signing, with a clear error', () => {
+		const results = runWithVsceSign('@vscode/vsce-sign-not-installed');
+
+		for (const [name, message] of Object.entries(results)) {
+			assert.match(message, /^Signing requires the optional dependency '@vscode\/vsce-sign', which is not installed\./, name);
+		}
+	});
+
+	it('should report the error of an installed @vscode/vsce-sign that fails to load', () => {
+		const broken = path.join(testDir, 'broken-vsce-sign.js');
+		fs.writeFileSync(broken, `require('./missing-internal-module');`);
+
+		const results = runWithVsceSign(broken);
+
+		for (const [name, message] of Object.entries(results)) {
+			assert.match(message, /^Cannot find module '\.\/missing-internal-module'/, name);
+		}
+	});
+});

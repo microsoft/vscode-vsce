@@ -26,7 +26,7 @@ import {
 import { detectYarn, getDependencies } from './npm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
-import * as vsceSign from '@vscode/vsce-sign';
+import type * as VsceSign from '@vscode/vsce-sign';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
 import { parsePackageSpec } from './packageSpec';
 
@@ -1994,6 +1994,20 @@ export async function pack(options: IPackageOptions = {}): Promise<IPackageResul
 	return { manifest, packagePath, files };
 }
 
+// @vscode/vsce-sign is an optional dependency, so load it only when a signing command needs it.
+function loadVsceSign(): typeof VsceSign {
+	try {
+		require.resolve('@vscode/vsce-sign');
+	} catch (err) {
+		throw new Error(
+			`Signing requires the optional dependency '@vscode/vsce-sign', which is not installed. Install it with 'npm install @vscode/vsce-sign' and try again.`,
+			{ cause: err }
+		);
+	}
+	// Resolved above, so any error from here on comes from @vscode/vsce-sign itself.
+	return require('@vscode/vsce-sign');
+}
+
 export async function signPackage(packageFile: string, signTool: string): Promise<string> {
 	if (!fs.existsSync(packageFile)) {
 		throw new Error(`Package file not found: ${packageFile}`);
@@ -2017,16 +2031,17 @@ export async function signPackage(packageFile: string, signTool: string): Promis
 }
 
 // Generate the signature manifest file
-export function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
+export async function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
 	if (!outputFile) {
 		const packageFolder = path.dirname(packageFile);
 		const packageName = path.basename(packageFile, '.vsix');
 		outputFile = path.join(packageFolder, `${packageName}.manifest`);
 	}
-	return vsceSign.generateManifest(packageFile, outputFile);
+	return loadVsceSign().generateManifest(packageFile, outputFile);
 }
 
 export async function verifySignature(packageFile: string, manifestFile: string, signatureFile: string): Promise<void> {
+	const vsceSign = loadVsceSign();
 	const sigzipPath = await createSignatureArchive(manifestFile, signatureFile);
 	try {
 		const result = await vsceSign.verify(packageFile, sigzipPath, true);
@@ -2044,7 +2059,7 @@ export async function verifySignature(packageFile: string, manifestFile: string,
 
 // Create a signature zip file containing the manifest and signature file
 export async function createSignatureArchive(manifestFile: string, signatureFile: string, outputFile?: string): Promise<string> {
-	return vsceSign.zip(manifestFile, signatureFile, outputFile)
+	return loadVsceSign().zip(manifestFile, signatureFile, outputFile)
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
