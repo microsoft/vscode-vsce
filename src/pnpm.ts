@@ -229,7 +229,12 @@ async function getInstall(cwd: string, workspace?: string) {
 		const settings = parse(await fs.readFile(metadata, 'utf8'));
 		for (const store of [settings?.storeDir, settings?.virtualStoreDir]) {
 			if (typeof store === 'string') {
-				stores.add(path.resolve(modules, store));
+				const location = path.resolve(modules, store);
+				stores.add(location);
+				// Match the real paths used by the crawler even for junctions and Windows short names.
+				if (await exists(location)) {
+					stores.add(await fs.realpath(location));
+				}
 			}
 		}
 	}

@@ -235,15 +235,18 @@ describe('pnpm', function () {
 		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
 		const modules = path.join(root, 'node_modules');
 		fs.mkdirSync(modules);
-		fs.writeFileSync(path.join(modules, '.modules.yaml'), JSON.stringify({
-			storeDir: path.join(cwd, 'cache', 'v11'),
-			virtualStoreDir: '../packages/extension/virtual',
-		}));
+		link(root, 'extension-link', cwd);
 		fs.mkdirSync(path.join(cwd, 'cache', 'v11'), { recursive: true });
 		fs.writeFileSync(path.join(cwd, 'cache', 'v11', 'index.db'), '');
 		fs.mkdirSync(path.join(cwd, 'virtual'));
 		fs.writeFileSync(path.join(cwd, 'virtual', 'lock.yaml'), '');
-		assert.deepStrictEqual(await listFiles({ cwd, packageManager: PackageManager.None }), ['package.json']);
+		for (const dir of [cwd, path.join(root, 'extension-link')]) {
+			fs.writeFileSync(path.join(modules, '.modules.yaml'), JSON.stringify({
+				storeDir: path.join(dir, 'cache', 'v11'),
+				virtualStoreDir: '../packages/extension/virtual',
+			}));
+			assert.deepStrictEqual(await listFiles({ cwd, packageManager: PackageManager.None }), ['package.json']);
+		}
 	});
 
 	it('rejects missing required packages and invalid names but honors --no-dependencies', async () => {
