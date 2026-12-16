@@ -30,6 +30,7 @@ import { tmpdir } from 'os';
 import { stripVTControlCharacters } from 'util';
 import { spawnSync } from 'child_process';
 import { XMLManifest, parseXmlManifest, parseContentTypes } from '../xml';
+import { readVSIXPackage, readZip } from '../zip';
 import { flatten, log } from '../util';
 import { validatePublisher } from '../validation';
 import * as jsonc from 'jsonc-parser';
@@ -247,6 +248,100 @@ describe('collect', function () {
 		]);
 	});
 
+	it('manifest.files includes the root license file without listing it', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+		const manifestCopy = { ...manifest, files: manifest.files?.filter(file => file !== 'LICENSE') };
+		const warnings: string[] = [];
+		const originalWarn = log.warn;
+		log.warn = message => warnings.push(message);
+
+		let files: IFile[];
+		let filesWithListedLicense: IFile[];
+		try {
+			files = await collect(manifestCopy, { cwd });
+			filesWithListedLicense = await collect(manifest, { cwd });
+		} finally {
+			log.warn = originalWarn;
+		}
+
+		await testPrintAndValidatePackagedFiles(files, cwd, manifestCopy, {}, false, false);
+
+		assert.deepStrictEqual(warnings.filter(warning => /LICENSE/.test(warning)), []);
+		assert.deepStrictEqual(files.map(f => f.path).sort(), filesWithListedLicense.map(f => f.path).sort());
+	});
+
+	describe('license with manifest.files', () => {
+		async function packWithLicenses(files: string[], licenses: string[]) {
+			const cwd = fs.mkdtempSync(path.join(testDir, 'license-'));
+			fs.mkdirSync(path.join(cwd, 'out'));
+			fs.writeFileSync(path.join(cwd, 'out', 'extension.js'), '');
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(createManifest({ license: 'MIT', files })));
+
+			for (const license of licenses) {
+				fs.writeFileSync(path.join(cwd, license), `${license} text`);
+			}
+
+			const packagePath = getVisxOutputPath();
+			const warnings: string[] = [];
+			const originalWarn = log.warn;
+			log.warn = message => warnings.push(message);
+
+			try {
+				await pack({ cwd, packagePath, dependencies: false });
+			} finally {
+				log.warn = originalWarn;
+			}
+
+			const { xmlManifest } = await readVSIXPackage(packagePath);
+
+			return {
+				// readZip lowercases entry names
+				entries: await readZip(packagePath, name => /licen[cs]e/i.test(name)),
+				license: xmlManifest.PackageManifest.Metadata[0].License?.[0],
+				licenseAssets: xmlManifest.PackageManifest.Assets[0].Asset
+					.filter(asset => asset.$.Type === 'Microsoft.VisualStudio.Services.Content.License')
+					.map(asset => asset.$.Path),
+				licenseWarnings: warnings.filter(warning => /LICENSE/.test(warning)),
+			};
+		}
+
+		it('should package an unlisted root license file', async () => {
+			const result = await packWithLicenses(['out'], ['LICENSE.md']);
+
+			assert.deepStrictEqual(result.licenseWarnings, []);
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.md']);
+			assert.strictEqual(result.entries.get('extension/license.md')!.toString('utf8'), 'LICENSE.md text');
+			assert.strictEqual(result.license, 'extension/LICENSE.md');
+			assert.deepStrictEqual(result.licenseAssets, ['extension/LICENSE.md']);
+		});
+
+		it('should package only the first by name of several unlisted root license files', async () => {
+			const result = await packWithLicenses(['out'], ['LICENSE.txt', 'LICENSE']);
+
+			assert.deepStrictEqual(result.licenseWarnings, []);
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.txt']);
+			assert.strictEqual(result.entries.get('extension/license.txt')!.toString('utf8'), 'LICENSE text');
+			assert.strictEqual(result.license, 'extension/LICENSE.txt');
+			assert.deepStrictEqual(result.licenseAssets, ['extension/LICENSE.txt']);
+		});
+
+		it('should keep a listed license file that LICENSE would be renamed to', async () => {
+			const result = await packWithLicenses(['out', 'LICENSE.txt'], ['LICENSE', 'LICENSE.txt']);
+
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.txt']);
+			assert.strictEqual(result.entries.get('extension/license.txt')!.toString('utf8'), 'LICENSE.txt text');
+			assert.strictEqual(result.license, 'extension/LICENSE.txt');
+		});
+
+		it('should keep using a listed license file when other root license files exist', async () => {
+			const result = await packWithLicenses(['out', 'LICENSE.md'], ['LICENSE', 'LICENSE.md']);
+
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.md']);
+			assert.strictEqual(result.license, 'extension/LICENSE.md');
+		});
+	});
+
 	it('does not assume an extension with many JavaScript files is unbundled', async () => {
 		const cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-js-count-'));
 		try {
@@ -351,6 +446,7 @@ describe('collect', function () {
 		assert.deepStrictEqual(names, [
 			'[Content_Types].xml',
 			'extension.vsixmanifest',
+			'extension/LICENSE.txt',
 			'extension/package.json',
 			'extension/readme.md',
 		]);
@@ -3664,6 +3760,24 @@ describe('LicenseProcessor', () => {
 		log.warn = originalUtilWarn;
 
 		assert.strictEqual(logs.length, 0);
+	});
+
+	it('should only detect default license files at the extension root', async () => {
+		const cases: [string, string | undefined][] = [
+			['extension/LICENSE', 'extension/LICENSE.txt'],
+			['extension/licence.MD', 'extension/licence.MD'],
+			['extension/License.txt', 'extension/License.txt'],
+			['extension/out/LICENSE', undefined],
+			['extension/LICENSE-MIT', undefined],
+			['extension/LICENSE.rst', undefined],
+			['LICENSE', undefined],
+		];
+
+		for (const [filePath, expected] of cases) {
+			const processor = new LicenseProcessor(createManifest(), {});
+			await processor.onFile({ path: filePath, contents: '' });
+			assert.strictEqual(processor.vsix.license, expected, filePath);
+		}
 	});
 });
 

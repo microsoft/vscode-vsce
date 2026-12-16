@@ -31,6 +31,14 @@ import { parsePackageSpec } from './packageSpec';
 
 const minimatchOptions: MinimatchOptions = { dot: true };
 
+/**
+ * Whether a path relative to the extension root is a license file that vsce
+ * picks up when package.json does not point to one with "SEE LICENSE IN".
+ */
+function isDefaultLicenseFile(filePath: string): boolean {
+	return /^licen[cs]e(\.(md|txt))?$/i.test(filePath);
+}
+
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
@@ -1102,7 +1110,7 @@ export class LicenseProcessor extends BaseProcessor {
 
 		if (!match || !match[1]) {
 			this.expectedLicenseName = 'LICENSE, LICENSE.md, or LICENSE.txt';
-			this.filter = name => /^extension\/licen[cs]e(\.(md|txt))?$/i.test(name);
+			this.filter = name => name.startsWith('extension/') && isDefaultLicenseFile(util.vsixPathToFilePath(name));
 		} else {
 			this.expectedLicenseName = match[1];
 			const regexp = new RegExp(`^${util.filePathToVsixPath(match[1])}$`);
@@ -1812,7 +1820,7 @@ function collectFiles(
 
 	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(async files => {
 		files = files.filter(f => !/\r$/m.test(f));
-		const { rawIgnore, filesExcludes } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
+		const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
 
 		return (
 			Promise.resolve(rawIgnore)
@@ -1849,6 +1857,9 @@ function collectFiles(
 					)
 				)
 
+				// Like npm, package the license file even when the "files" property doesn't list it
+				.then(included => (usesFilesProperty ? includeDefaultLicenseFile(cwd, files, included) : included))
+
 				// Remove files matching the exclude patterns of the "files" property, except for mandatory files
 				.then(files => {
 					if (filesExcludes.length === 0) {
@@ -1867,17 +1878,40 @@ function collectFiles(
 }
 
 /**
+ * Adds a root license file to the files that a package.json "files" allowlist selected, unless the
+ * allowlist already selected one. Only one regular file is added, picked by name so the result is
+ * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
+ * LICENSE.txt can't clash with another added license file.
+ */
+async function includeDefaultLicenseFile(cwd: string, allFiles: string[], included: string[]): Promise<string[]> {
+	if (included.some(isDefaultLicenseFile)) {
+		return included;
+	}
+
+	for (const file of allFiles.filter(isDefaultLicenseFile).sort()) {
+		const stat = await fs.promises.stat(path.join(cwd, file)).catch(() => undefined);
+
+		if (stat?.isFile()) {
+			return [...included, file];
+		}
+	}
+
+	return included;
+}
+
+/**
  * Reads the ignore rules from the .vscodeignore file (or `ignoreFile`). When there is none, derives
  * them from the "files" property of package.json: everything is ignored except the include patterns.
  * `filesExcludes` holds the exclude patterns of the "files" property, which must be applied last.
+ * `usesFilesProperty` tells whether the rules come from the "files" property.
  */
 async function readIgnoreRules(
 	cwd: string,
 	ignoreFile: string | undefined,
 	manifestFiles: string[] | undefined
-): Promise<{ rawIgnore: string; filesExcludes: string[] }> {
+): Promise<{ rawIgnore: string; filesExcludes: string[]; usesFilesProperty: boolean }> {
 	try {
-		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [] };
+		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [], usesFilesProperty: false };
 	} catch (err: any) {
 		if (err.code !== 'ENOENT' || ignoreFile) {
 			throw err;
@@ -1886,11 +1920,11 @@ async function readIgnoreRules(
 
 	// No .vscodeignore file exists and "files" property not used in package.json
 	if (!manifestFiles) {
-		return { rawIgnore: '', filesExcludes: [] };
+		return { rawIgnore: '', filesExcludes: [], usesFilesProperty: false };
 	}
 
 	const { includes, excludes } = splitFilesPatterns(manifestFiles);
-	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes };
+	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes, usesFilesProperty: true };
 }
 
 /**
