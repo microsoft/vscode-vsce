@@ -20,6 +20,8 @@ import {
 	verifySignature,
 	createSignatureArchive,
 	signPackage,
+	ILocalFile,
+	listFiles,
 } from '../package';
 import { createVSIX } from '../api';
 import { ManifestPackage } from '../manifest';
@@ -366,6 +368,14 @@ describe('collect', function () {
 		}
 	});
 
+	it('manifest.files with a relative cwd', async () => {
+		const cwd = path.relative(process.cwd(), fixture('manifestFiles'));
+		const manifest = await readManifest(cwd);
+		const files = await collect(manifest, { cwd });
+
+		await testPrintAndValidatePackagedFiles(files, cwd, manifest, {}, false, false);
+	});
+
 	it('manifest.files unused-files-patterns check 1', async () => {
 		const cwd = fixture('manifestFiles');
 		const manifest = await readManifest(cwd);
@@ -654,6 +664,106 @@ describe('collect', function () {
 			.then(files => {
 				files.forEach(file => assert.ok(file.path.indexOf('/node_modules/which/') < 0, file.path));
 			});
+	});
+
+	describe('npm workspaces', () => {
+		let root: string;
+
+		const write = (file: string, contents: string) => {
+			fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+			fs.writeFileSync(path.join(root, file), contents);
+		};
+		const writePackage = (dir: string, json: object) => {
+			write(`${dir}/package.json`, JSON.stringify(json));
+			write(`${dir}/index.js`, '');
+		};
+		const link = (target: string, linkPath: string) => {
+			fs.mkdirSync(path.dirname(path.join(root, linkPath)), { recursive: true });
+			fs.symlinkSync(path.join(root, target), path.join(root, linkPath), 'junction');
+		};
+
+		beforeEach(() => {
+			root = fs.mkdtempSync(path.join(tmpdir(), 'vsce-workspace-'));
+			write('package.json', JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] }));
+			write('ROOT_NOTES.md', '');
+			write('.eslintignore', '');
+			writePackage('packages/ext', {
+				name: 'ext',
+				publisher: 'mocha',
+				version: '1.0.0',
+				engines: { vscode: '*' },
+				dependencies: { 'dep-a': '1.0.0', 'dep-b': '1.0.0', lib: '1.0.0' },
+				devDependencies: { 'dev-only': '1.0.0' },
+			});
+			writePackage('packages/lib', { name: 'lib', version: '1.0.0', dependencies: { 'dep-b': '2.0.0' } });
+			writePackage('packages/other', { name: 'other', version: '1.0.0' });
+			writePackage('node_modules/dep-a', { name: 'dep-a', version: '1.0.0', dependencies: { 'dep-c': '2.0.0' } });
+			writePackage('node_modules/dep-a/node_modules/dep-c', { name: 'dep-c', version: '2.0.0' });
+			writePackage('node_modules/dep-b', { name: 'dep-b', version: '1.0.0' });
+			writePackage('node_modules/dev-only', { name: 'dev-only', version: '1.0.0' });
+			writePackage('packages/lib/node_modules/dep-b', { name: 'dep-b', version: '2.0.0' });
+			link('packages/ext', 'node_modules/ext');
+			link('packages/lib', 'node_modules/lib');
+			link('packages/other', 'node_modules/other');
+		});
+
+		afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+		it('should package hoisted dependencies where Node.js resolves them', async () => {
+			const cwd = path.join(root, 'packages', 'ext');
+			const manifest = await readManifest(cwd);
+			const files = await collect(manifest, { cwd, useYarn: false });
+
+			assert.deepStrictEqual(files.filter(f => /^extension\//.test(f.path)).map(f => f.path).sort(), [
+				'extension/index.js',
+				'extension/node_modules/dep-a/index.js',
+				'extension/node_modules/dep-a/node_modules/dep-c/index.js',
+				'extension/node_modules/dep-a/node_modules/dep-c/package.json',
+				'extension/node_modules/dep-a/package.json',
+				'extension/node_modules/dep-b/index.js',
+				'extension/node_modules/dep-b/package.json',
+				'extension/node_modules/lib/index.js',
+				'extension/node_modules/lib/node_modules/dep-b/index.js',
+				'extension/node_modules/lib/node_modules/dep-b/package.json',
+				'extension/node_modules/lib/package.json',
+				'extension/package.json',
+			]);
+
+			const libDepB = files.find(f => f.path === 'extension/node_modules/lib/node_modules/dep-b/package.json') as ILocalFile;
+			assert.strictEqual(fs.realpathSync(libDepB.localPath), fs.realpathSync(path.join(root, 'packages/lib/node_modules/dep-b/package.json')));
+		});
+
+		it('should list hoisted dependencies without paths outside the extension', async () => {
+			const files = await listFiles({ cwd: path.join(root, 'packages', 'ext'), useYarn: false });
+
+			assert.ok(files.includes('node_modules/dep-b/package.json'), files.join('\n'));
+			assert.ok(files.every(f => !f.startsWith('..')), files.join('\n'));
+		});
+
+		it('should match "files" include patterns against dependencies nested in a workspace package inside the extension', async () => {
+			writePackage('packages/ext/server', { name: 'server', version: '1.0.0', dependencies: { 'dep-b': '2.0.0' } });
+			writePackage('packages/ext/server/node_modules/dep-b', { name: 'dep-b', version: '2.0.0' });
+			link('packages/ext/server', 'node_modules/server');
+			write('package.json', JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*', 'packages/ext/server'] }));
+			const cwd = path.join(root, 'packages', 'ext');
+			const manifest = await readManifest(cwd);
+			manifest.dependencies = { ...manifest.dependencies, server: '1.0.0' };
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(manifest));
+			const files = await collect({ ...manifest, files: ['index.js', 'node_modules/server/node_modules/dep-b/**'] }, { cwd, useYarn: false });
+
+			assert.ok(files.some(f => f.path === 'extension/node_modules/server/node_modules/dep-b/index.js'), files.map(f => f.path).join('\n'));
+			await testPrintAndValidatePackagedFiles(files, cwd, { ...manifest, files: ['index.js', 'node_modules/server/node_modules/dep-b/**'] }, {}, false, false);
+		});
+
+		it('should match "files" include patterns against hoisted dependencies', async () => {
+			const cwd = path.join(root, 'packages', 'ext');
+			const manifest = { ...(await readManifest(cwd)), files: ['index.js', 'node_modules/dep-a/**', 'node_modules/lib'] };
+			const files = await collect(manifest, { cwd, useYarn: false });
+
+			assert.ok(files.some(f => f.path === 'extension/node_modules/lib/index.js'));
+			assert.ok(!files.some(f => f.path.startsWith('extension/node_modules/dep-b/')));
+			await testPrintAndValidatePackagedFiles(files, cwd, manifest, {}, false, false);
+		});
 	});
 
 	it('should skip all dependencies when using --no-dependencies', async () => {
