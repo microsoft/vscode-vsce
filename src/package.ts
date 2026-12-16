@@ -2073,14 +2073,14 @@ export async function createSignatureArchive(manifestFile: string, signatureFile
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
+	const cwd = options.cwd || process.cwd();
+	const manifest = await readManifest(cwd);
+	util.patchOptionsWithManifest(options, manifest);
+
 	if (options.signTool) {
 		// Fail before running scripts or bumping the version if signing can't work.
 		loadVsceSign();
 	}
-
-	const cwd = options.cwd || process.cwd();
-	const manifest = await readManifest(cwd);
-	util.patchOptionsWithManifest(options, manifest);
 
 	await prepublish(cwd, manifest, options.useYarn);
 	await versionBump(options);

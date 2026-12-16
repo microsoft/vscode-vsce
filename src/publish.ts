@@ -108,11 +108,6 @@ type AuthenticationOptions = Pick<IPublishOptions, 'pat' | 'azureCredential' | '
 export async function publish(options: IPublishOptions = {}): Promise<any> {
 	validateAuthenticationOptions(options);
 
-	if (options.signTool) {
-		// Fail before running scripts, bumping the version or uploading if signing can't work.
-		loadVsceSign();
-	}
-
 	if (options.packagePath) {
 		if (options.version) {
 			throw new Error(`Both options not supported simultaneously: 'packagePath' and 'version'.`);
@@ -176,6 +171,11 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 		const cwd = options.cwd || process.cwd();
 		const manifest = await readManifest(cwd);
 		patchOptionsWithManifest(options, manifest);
+
+		if (options.signTool) {
+			// Fail before running scripts or bumping the version if signing can't work.
+			loadVsceSign();
+		}
 
 		// Validate marketplace requirements before prepublish to avoid unnecessary work
 		validateManifestForPublishing(manifest, options);

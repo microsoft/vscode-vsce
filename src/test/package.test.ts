@@ -3444,9 +3444,11 @@ describe('@vscode/vsce-sign loading', function () {
 	afterEach(() => fs.rmSync(testDir, { recursive: true, force: true }));
 
 	// Runs the public API in a fresh Node process where '@vscode/vsce-sign' resolves to `redirect`: packages
-	// without signing, then tries each way to sign. Returns each attempt's error message, or 'ok'.
-	function runWithVsceSign(redirect: string): Record<string, string> {
+	// without signing, then tries each way to sign. Returns each attempt's error message, or 'ok', and the
+	// result of publishing with a prebuilt signature archive, which must not need '@vscode/vsce-sign'.
+	function runWithVsceSign(redirect: string): { attempts: Record<string, string>; prebuiltSignature: string } {
 		const script = `
+			const fs = require('fs');
 			const Module = require('module');
 			const resolve = Module._resolveFilename;
 			Module._resolveFilename = function (request, ...args) {
@@ -3454,30 +3456,43 @@ describe('@vscode/vsce-sign loading', function () {
 			};
 			const api = require(${JSON.stringify(path.join(__dirname, '..', 'api'))});
 			const sign = require(${JSON.stringify(path.join(__dirname, '..', 'package'))});
+			const cwd = ${JSON.stringify(testDir)};
 			const vsix = ${JSON.stringify(vsixPath)};
+			const signedVsix = ${JSON.stringify(signedVsixPath)};
+			const bump = { cwd, version: '1.0.1', gitTagVersion: false };
 			(async () => {
-				await api.createVSIX({ cwd: ${JSON.stringify(testDir)}, packagePath: vsix, allowMissingRepository: true });
-				const bumpAndSign = { cwd: ${JSON.stringify(testDir)}, version: '1.0.1', gitTagVersion: false, signTool: vsix };
-				const calls = {
-					generateManifest: () => sign.generateManifest(vsix),
-					createSignatureArchive: () => sign.createSignatureArchive(vsix, vsix),
-					verifySignature: () => sign.verifySignature(vsix, vsix, vsix),
-					signPackage: () => sign.signPackage(vsix, vsix),
-					createVSIXWithSignTool: () => api.createVSIX({ ...bumpAndSign, packagePath: ${JSON.stringify(signedVsixPath)} }),
-					publishWithSignTool: () => api.publish({ ...bumpAndSign, pat: 'fake-pat' }),
-				};
-				const results = {};
-				for (const [name, call] of Object.entries(calls)) {
-					results[name] = await call().then(() => 'ok', err => err.message);
-				}
-				console.log('RESULTS' + JSON.stringify(results));
+				await api.createVSIX({ cwd, packagePath: vsix, allowMissingRepository: true });
+
+				const attempts = {};
+				const attempt = async (name, call) => { attempts[name] = await call().then(() => 'ok', err => err.message); };
+				await attempt('generateManifest', () => sign.generateManifest(vsix));
+				await attempt('createSignatureArchive', () => sign.createSignatureArchive(vsix, vsix));
+				await attempt('verifySignature', () => sign.verifySignature(vsix, vsix, vsix));
+				await attempt('signPackage', () => sign.signPackage(vsix, vsix));
+				await attempt('createVSIX with signTool', () => api.createVSIX({ ...bump, signTool: vsix, packagePath: signedVsix }));
+				await attempt('publish with signTool', () => api.publish({ ...bump, signTool: vsix, pat: 'fake-pat' }));
+
+				const manifestFile = cwd + '/package.json';
+				fs.writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifestFile, 'utf-8')), vsce: { signTool: vsix } }));
+				await attempt('createVSIX with vsce.signTool', () => api.createVSIX({ ...bump, packagePath: signedVsix }));
+				await attempt('publish with vsce.signTool', () => api.publish({ ...bump, pat: 'fake-pat' }));
+
+				// --sigzipPath takes precedence over --sign-tool, so this doesn't sign and only fails to reach the Marketplace.
+				const prebuiltSignature = await api.publishVSIX(vsix, { sigzipPath: [vsix], signTool: vsix, pat: 'fake-pat' }).then(() => 'ok', err => err.message);
+				console.log('RESULTS' + JSON.stringify({ attempts, prebuiltSignature }));
 			})().catch(err => { console.error(err); process.exit(1); });
 		`;
 
 		const result = spawnSync(process.execPath, ['-r', 'ts-node/register', '-e', script], {
 			cwd: testDir,
 			encoding: 'utf-8',
-			env: { ...process.env, TS_NODE_TRANSPILE_ONLY: 'true', TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json') },
+			env: {
+				...process.env,
+				TS_NODE_TRANSPILE_ONLY: 'true',
+				TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json'),
+				// Nothing listens here, so publishing can never reach a real Marketplace.
+				VSCE_MARKETPLACE_URL: 'http://127.0.0.1:9',
+			},
 		});
 
 		assert.strictEqual(result.status, 0, result.stderr);
@@ -3488,21 +3503,23 @@ describe('@vscode/vsce-sign loading', function () {
 	}
 
 	it('should package without it, and fail only when signing, with a clear error', () => {
-		const results = runWithVsceSign('@vscode/vsce-sign-not-installed');
+		const { attempts, prebuiltSignature } = runWithVsceSign('@vscode/vsce-sign-not-installed');
 
-		for (const [name, message] of Object.entries(results)) {
+		for (const [name, message] of Object.entries(attempts)) {
 			assert.match(message, /^Signing requires the optional dependency '@vscode\/vsce-sign', which is not installed\./, name);
 		}
+		assert.doesNotMatch(prebuiltSignature, /vsce-sign/);
 	});
 
 	it('should report the error of an installed @vscode/vsce-sign that fails to load', () => {
 		const broken = path.join(testDir, 'broken-vsce-sign.js');
 		fs.writeFileSync(broken, `require('./missing-internal-module');`);
 
-		const results = runWithVsceSign(broken);
+		const { attempts, prebuiltSignature } = runWithVsceSign(broken);
 
-		for (const [name, message] of Object.entries(results)) {
+		for (const [name, message] of Object.entries(attempts)) {
 			assert.match(message, /^Cannot find module '\.\/missing-internal-module'/, name);
 		}
+		assert.doesNotMatch(prebuiltSignature, /missing-internal-module/);
 	});
 });
