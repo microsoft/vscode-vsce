@@ -71,50 +71,51 @@ export function validateVSCodeTypesCompatibility(engineVersion: string, typeVers
 		throw new Error(`Missing @types/vscode version`);
 	}
 
-	let plainEngineVersion: string, plainTypeVersion: string;
+	if (isVSCodeTypesVersionNewerThanEngine(engineVersion, typeVersion)) {
+		throw new Error(
+			`@types/vscode ${typeVersion} greater than engines.vscode ${engineVersion}. Either upgrade engines.vscode or use an older @types/vscode version`
+		);
+	}
+}
 
-	try {
-		const engineSemver = parsePackageSpec(`vscode@${engineVersion}`);
-		plainEngineVersion = engineSemver.version;
-	} catch (err) {
-		throw new Error('Failed to parse semver of engines.vscode');
+/**
+ * Warns when the installed @types/vscode is newer than engines.vscode, even if the declared
+ * range passes `validateVSCodeTypesCompatibility` (e.g. `^1.84.0` resolving to 1.94.0).
+ */
+export function validateInstalledVSCodeTypesCompatibility(engineVersion: string, installedTypeVersion: string): void {
+	if (engineVersion === '*' || !semver.valid(installedTypeVersion)) {
+		return;
 	}
 
-	try {
-		const typeSemver = parsePackageSpec(`@types/vscode@${typeVersion}`);
-		plainTypeVersion = typeSemver.version;
-	} catch (err) {
-		throw new Error('Failed to parse semver of @types/vscode');
+	if (!isVSCodeTypesVersionNewerThanEngine(engineVersion, installedTypeVersion)) {
+		return;
 	}
 
+	const engineMinVersion = semver.minVersion(engineVersion);
+	if (engineMinVersion) {
+		log.warn(
+			`Installed @types/vscode ${installedTypeVersion} is newer than engines.vscode ${engineVersion}, so your extension may use APIs that are not available in VS Code ${engineMinVersion}. Pin @types/vscode to "~${engineMinVersion.major}.${engineMinVersion.minor}.0" or upgrade engines.vscode.`
+		);
+	}
+}
+
+function getPlainVersion(name: string, version: string, fieldName: string): string {
+	try {
+		return parsePackageSpec(`${name}@${version}`).version;
+	} catch (err) {
+		throw new Error(`Failed to parse semver of ${fieldName}`);
+	}
+}
+
+function isVSCodeTypesVersionNewerThanEngine(engineVersion: string, typeVersion: string): boolean {
 	// For all `x`, use smallest version for comparison
-	plainEngineVersion = plainEngineVersion.replace(/x/g, '0');
+	const plainEngineVersion = getPlainVersion('vscode', engineVersion, 'engines.vscode').replace(/x/g, '0');
+	const plainTypeVersion = getPlainVersion('@types/vscode', typeVersion, '@types/vscode');
 
-	const [typeMajor, typeMinor] = plainTypeVersion.split('.').map(x => {
-		try {
-			return parseInt(x);
-		} catch (err) {
-			return 0;
-		}
-	});
-	const [engineMajor, engineMinor] = plainEngineVersion.split('.').map(x => {
-		try {
-			return parseInt(x);
-		} catch (err) {
-			return 0;
-		}
-	});
+	const [typeMajor, typeMinor] = plainTypeVersion.split('.').map(x => parseInt(x));
+	const [engineMajor, engineMinor] = plainEngineVersion.split('.').map(x => parseInt(x));
 
-	const error = new Error(
-		`@types/vscode ${typeVersion} greater than engines.vscode ${engineVersion}. Either upgrade engines.vscode or use an older @types/vscode version`
-	);
-
-	if (typeMajor > engineMajor) {
-		throw error;
-	}
-	if (typeMajor === engineMajor && typeMinor > engineMinor) {
-		throw error;
-	}
+	return typeMajor > engineMajor || (typeMajor === engineMajor && typeMinor > engineMinor);
 }
 
 export function validateExtensionDependencies(dependencies: string[] | undefined, fieldName: string): void {

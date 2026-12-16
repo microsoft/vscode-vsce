@@ -228,3 +228,27 @@ export function getLatestVersion(name: string, cancellationToken?: CancellationT
 		.then(() => exec(`npm show ${name} version`, {}, cancellationToken))
 		.then(parseStdout);
 }
+
+/**
+ * Returns the version of `packageName` installed in the nearest `node_modules` folder of `cwd`
+ * or one of its parents, or `undefined` if it isn't installed or can't be read.
+ */
+export function getInstalledPackageVersion(cwd: string, packageName: string): string | undefined {
+	try {
+		for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
+			const packageJsonPath = path.join(dir, 'node_modules', packageName, 'package.json');
+
+			if (fs.existsSync(packageJsonPath)) {
+				const { version } = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+				return typeof version === 'string' ? version : undefined;
+			}
+
+			if (path.dirname(dir) === dir) {
+				return undefined;
+			}
+		}
+	} catch {
+		// Invalid JSON, or a folder we aren't allowed to read (e.g. Node's permission model)
+		return undefined;
+	}
+}
