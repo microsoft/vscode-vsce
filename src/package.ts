@@ -26,7 +26,6 @@ import {
 import { detectYarn, getDependencies } from './npm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
-import * as vsceSign from '@vscode/vsce-sign';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
 import { parsePackageSpec } from './packageSpec';
 
@@ -756,6 +755,8 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 	private regexp: RegExp;
 	private baseContentUrl: string | undefined;
 	private baseImagesUrl: string | undefined;
+	private contentDirectory: string | undefined;
+	private imagesDirectory: string | undefined;
 	private rewriteRelativeLinks: boolean;
 	private isGitHub: boolean;
 	private isGitLab: boolean;
@@ -777,8 +778,12 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 		this.regexp = new RegExp(`^${util.filePathToVsixPath(filePath)}$`, 'i');
 
 		const guess = this.guessBaseUrls(options.githubBranch || options.gitlabBranch);
+		const directory = guess && this.getRepositoryDirectory();
 		this.baseContentUrl = options.baseContentUrl || (guess && guess.content);
 		this.baseImagesUrl = options.baseImagesUrl || options.baseContentUrl || (guess && guess.images);
+		// repository.directory only applies to the base URLs guessed from the repository
+		this.contentDirectory = options.baseContentUrl ? undefined : directory;
+		this.imagesDirectory = options.baseImagesUrl || options.baseContentUrl ? undefined : directory;
 		this.rewriteRelativeLinks = options.rewriteRelativeLinks ?? true;
 		this.repositoryUrl = guess && guess.repository;
 		this.isGitHub = isGitHubRepository(this.repositoryUrl);
@@ -834,7 +839,8 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return `${isImage}[${title}](${link})`;
 				}
 
-				return `${isImage}[${title}](${urljoin(prefix, path.posix.normalize(link))})`;
+				const directory = isImage ? this.imagesDirectory : this.contentDirectory;
+				return `${isImage}[${title}](${urljoin(prefix, this.toRepositoryPath(link, directory))})`;
 			};
 
 			// Replace Markdown links with urls
@@ -855,7 +861,7 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return all;
 				}
 
-				return all.replace(link, urljoin(prefix, path.posix.normalize(link)));
+				return all.replace(link, urljoin(prefix, this.toRepositoryPath(link, this.imagesDirectory)));
 			});
 
 			if ((this.gitHubIssueLinking && this.isGitHub) || (this.gitLabIssueLinking && this.isGitLab)) {
@@ -1013,6 +1019,32 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 		}
 
 		return undefined;
+	}
+
+	// Like on GitHub and GitLab, relative links resolve against the extension's directory and links starting with '/' against the repository root
+	private toRepositoryPath(link: string, directory: string | undefined): string {
+		return path.posix.normalize(directory && !link.startsWith('/') ? `${directory}/${link}` : link);
+	}
+
+	// npm's repository.directory: the extension's folder inside a monorepo, as an encoded URL path
+	private getRepositoryDirectory(): string | undefined {
+		const repository = this.manifest.repository;
+
+		if (!repository || typeof repository !== 'object' || typeof repository.directory !== 'string' || !repository.directory.isWellFormed()) {
+			return undefined;
+		}
+
+		const directory = path.posix.normalize(repository.directory.replace(/\\/g, '/').replace(/^\/+/, '')).replace(/\/+$/, '');
+
+		if (directory === '.' || directory === '..' || directory.startsWith('../')) {
+			return undefined;
+		}
+
+		// Encode every character that could end the URL or the Markdown around it, such as '#', '?' or ')'
+		return directory
+			.split('/')
+			.map(segment => encodeURIComponent(segment).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`))
+			.join('/');
 	}
 }
 
@@ -1782,29 +1814,12 @@ function collectFiles(
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(files => {
+	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(async files => {
 		files = files.filter(f => !/\r$/m.test(f));
-		let usesManifestFileIncludes = false;
+		const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
 
 		return (
-			fs.promises
-				.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
-				.catch<string>(err => {
-					if (err.code !== 'ENOENT' || ignoreFile) {
-						return Promise.reject(err);
-					}
-
-					// No .vscodeignore file exists
-					if (!manifestFileIncludes) {
-						// "files" property not used in package.json
-						return '';
-					}
-
-					// include all files in manifestFileIncludes and ignore the rest
-					usesManifestFileIncludes = true;
-					return manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r');
-				})
-
+			Promise.resolve(rawIgnore)
 				// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
 				.then(rawIgnore =>
 					rawIgnore
@@ -1815,10 +1830,7 @@ function collectFiles(
 				)
 
 				// Add '/**' to possible folder names
-				.then(ignore => [
-					...ignore,
-					...ignore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
-				])
+				.then(ignore => [...ignore, ...ignore.flatMap(i => getFolderContentsPattern(i) ?? [])])
 
 				// Combine with default ignore list
 				.then(ignore => [...defaultIgnore, ...ignore, ...notIgnored])
@@ -1842,7 +1854,21 @@ function collectFiles(
 				)
 
 				// Like npm, package the license file even when the "files" property doesn't list it
-				.then(included => (usesManifestFileIncludes ? includeDefaultLicenseFile(cwd, files, included) : included))
+				.then(included => (usesFilesProperty ? includeDefaultLicenseFile(cwd, files, included) : included))
+
+				// Remove files matching the exclude patterns of the "files" property, except for mandatory files
+				.then(files => {
+					if (filesExcludes.length === 0) {
+						return files;
+					}
+
+					const excludes = [...filesExcludes, ...filesExcludes.flatMap(e => getFolderContentsPattern(e) ?? [])];
+					return files.filter(
+						f =>
+							!excludes.some(e => minimatch(f, e, minimatchOptions)) ||
+							notIgnored.some(n => minimatch(f, n.slice(1), minimatchOptions))
+					);
+				})
 		);
 	});
 }
@@ -1867,6 +1893,68 @@ async function includeDefaultLicenseFile(cwd: string, allFiles: string[], includ
 	}
 
 	return included;
+}
+
+/**
+ * Reads the ignore rules from the .vscodeignore file (or `ignoreFile`). When there is none, derives
+ * them from the "files" property of package.json: everything is ignored except the include patterns.
+ * `filesExcludes` holds the exclude patterns of the "files" property, which must be applied last.
+ * `usesFilesProperty` tells whether the rules come from the "files" property.
+ */
+async function readIgnoreRules(
+	cwd: string,
+	ignoreFile: string | undefined,
+	manifestFiles: string[] | undefined
+): Promise<{ rawIgnore: string; filesExcludes: string[]; usesFilesProperty: boolean }> {
+	try {
+		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [], usesFilesProperty: false };
+	} catch (err: any) {
+		if (err.code !== 'ENOENT' || ignoreFile) {
+			throw err;
+		}
+	}
+
+	// No .vscodeignore file exists and "files" property not used in package.json
+	if (!manifestFiles) {
+		return { rawIgnore: '', filesExcludes: [], usesFilesProperty: false };
+	}
+
+	const { includes, excludes } = splitFilesPatterns(manifestFiles);
+	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes, usesFilesProperty: true };
+}
+
+/**
+ * Splits the "files" property of package.json into include patterns and exclude patterns.
+ * Exclude patterns start with "!" and remove files matched by the include patterns, regardless
+ * of where they appear in the list. All leading "!" are stripped so that an exclude pattern is
+ * never treated as a minimatch negation.
+ */
+function splitFilesPatterns(patterns: string[]): { includes: string[]; excludes: string[] } {
+	const includes: string[] = [];
+	const excludes: string[] = [];
+
+	for (const pattern of patterns) {
+		const trimmed = pattern.trim();
+		if (trimmed.startsWith('!')) {
+			excludes.push(trimmed.replace(/^!+/, ''));
+		} else {
+			includes.push(pattern);
+		}
+	}
+
+	return { includes, excludes };
+}
+
+/**
+ * Returns a pattern matching the contents of `pattern` when it could name a folder, or
+ * `undefined` when its last segment contains a wildcard.
+ */
+function getFolderContentsPattern(pattern: string): string | undefined {
+	if (/(^|\/)[^/]*\*[^/]*$/.test(pattern)) {
+		return undefined;
+	}
+
+	return /\/$/.test(pattern) ? `${pattern}**` : `${pattern}/**`;
 }
 
 export function processFiles(processors: IProcessor[], files: IFile[]): Promise<IFile[]> {
@@ -2031,6 +2119,31 @@ export async function pack(options: IPackageOptions = {}): Promise<IPackageResul
 	return { manifest, packagePath, files };
 }
 
+// The parts of @vscode/vsce-sign that vsce uses. It is an optional dependency, so vsce must build without its types.
+interface IVsceSign {
+	generateManifest(vsixFilePath: string, manifestFilePath?: string): Promise<string>;
+	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<{ readonly code: string; readonly output?: string }>;
+	zip(manifestFilePath: string, signatureFilePath: string, signatureArchiveFilePath?: string): Promise<string>;
+	readonly ExtensionSignatureVerificationCode: { readonly Success: string };
+}
+
+// Load @vscode/vsce-sign only when signing, so everything else works without it.
+export function loadVsceSign(): IVsceSign {
+	try {
+		require.resolve('@vscode/vsce-sign');
+	} catch (err: any) {
+		if (err?.code !== 'MODULE_NOT_FOUND') {
+			throw err;
+		}
+		throw new Error(
+			`Signing requires the optional dependency '@vscode/vsce-sign', which is not installed. Install it where @vscode/vsce is installed, for example with 'npm install @vscode/vsce-sign' (add '-g' for a global install), and try again.`,
+			{ cause: err }
+		);
+	}
+	// Resolved above, so any error from here on comes from @vscode/vsce-sign itself.
+	return require('@vscode/vsce-sign');
+}
+
 export async function signPackage(packageFile: string, signTool: string): Promise<string> {
 	if (!fs.existsSync(packageFile)) {
 		throw new Error(`Package file not found: ${packageFile}`);
@@ -2054,16 +2167,17 @@ export async function signPackage(packageFile: string, signTool: string): Promis
 }
 
 // Generate the signature manifest file
-export function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
+export async function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
 	if (!outputFile) {
 		const packageFolder = path.dirname(packageFile);
 		const packageName = path.basename(packageFile, '.vsix');
 		outputFile = path.join(packageFolder, `${packageName}.manifest`);
 	}
-	return vsceSign.generateManifest(packageFile, outputFile);
+	return loadVsceSign().generateManifest(packageFile, outputFile);
 }
 
 export async function verifySignature(packageFile: string, manifestFile: string, signatureFile: string): Promise<void> {
+	const vsceSign = loadVsceSign();
 	const sigzipPath = await createSignatureArchive(manifestFile, signatureFile);
 	try {
 		const result = await vsceSign.verify(packageFile, sigzipPath, true);
@@ -2081,13 +2195,18 @@ export async function verifySignature(packageFile: string, manifestFile: string,
 
 // Create a signature zip file containing the manifest and signature file
 export async function createSignatureArchive(manifestFile: string, signatureFile: string, outputFile?: string): Promise<string> {
-	return vsceSign.zip(manifestFile, signatureFile, outputFile)
+	return loadVsceSign().zip(manifestFile, signatureFile, outputFile)
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
 	const cwd = options.cwd || process.cwd();
 	const manifest = await readManifest(cwd);
 	util.patchOptionsWithManifest(options, manifest);
+
+	if (options.signTool) {
+		// Fail before running scripts or bumping the version if signing can't work.
+		loadVsceSign();
+	}
 
 	await prepublish(cwd, manifest, options.useYarn);
 	await versionBump(options);
@@ -2129,14 +2248,9 @@ export async function listFiles(options: IListFilesOptions = {}): Promise<string
 	return await collectFiles(cwd, getDependenciesOption(options), options.packagedDependencies, options.ignoreFile, manifest.files, options.readmePath, options.followSymlinks);
 }
 
-interface ILSOptions {
+// Same option names as `vsce package`, so the `vsce` options in package.json apply to both
+interface ILSOptions extends Pick<IPackageOptions, 'useYarn' | 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'> {
 	readonly tree?: boolean;
-	readonly useYarn?: boolean;
-	readonly packagedDependencies?: string[];
-	readonly ignoreFile?: string;
-	readonly dependencies?: boolean;
-	readonly readmePath?: string;
-	readonly followSymlinks?: boolean;
 }
 
 /**
@@ -2145,8 +2259,18 @@ interface ILSOptions {
 export async function ls(options: ILSOptions = {}): Promise<void> {
 	const cwd = process.cwd();
 	const manifest = await readManifest(cwd);
+	util.patchOptionsWithManifest(options, manifest);
 
-	const files = await listFiles({ ...options, cwd, manifest });
+	const files = await listFiles({
+		cwd,
+		manifest,
+		useYarn: options.useYarn,
+		packagedDependencies: options.dependencyEntryPoints,
+		ignoreFile: options.ignoreFile,
+		dependencies: options.dependencies,
+		readmePath: options.readmePath,
+		followSymlinks: options.followSymlinks,
+	});
 
 	if (options.tree) {
 		const printableFileStructure = await util.generateFileStructureTree(
@@ -2194,18 +2318,18 @@ export async function printAndValidatePackagedFiles(files: IFile[], cwd: string,
 	// the package does not include at least one file for each include pattern
 	else if (manifest.files !== undefined && manifest.files.length > 0 && !options.allowUnusedFilesPattern) {
 		const localPaths = files.map(f => util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path))));
-		const filesIncludePatterns = manifest.files.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
+		const filesIncludePatterns = splitFilesPatterns(manifest.files).includes.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
 
 		const unusedIncludePatterns = filesIncludePatterns.filter(includePattern => {
-			let absoluteIncludePattern = includePattern.absolute;
+			const absoluteIncludePattern = includePattern.absolute;
 			// Check if the pattern provided by the user matches any file in the package
 			if (localPaths.some(localFilePath => minimatch(localFilePath, absoluteIncludePattern, minimatchOptions))) {
 				return false;
 			}
 			// Check if the pattern provided by the user matches any folder in the package
-			if (!/(^|\/)[^/]*\*[^/]*$/.test(absoluteIncludePattern)) {
-				absoluteIncludePattern = (/\/$/.test(absoluteIncludePattern) ? `${absoluteIncludePattern}**` : `${absoluteIncludePattern}/**`);
-				return !localPaths.some(localFilePath => minimatch(localFilePath, absoluteIncludePattern, minimatchOptions));
+			const folderContentsPattern = getFolderContentsPattern(absoluteIncludePattern);
+			if (folderContentsPattern) {
+				return !localPaths.some(localFilePath => minimatch(localFilePath, folderContentsPattern, minimatchOptions));
 			}
 			// Pattern does not match any file or folder
 			return true;

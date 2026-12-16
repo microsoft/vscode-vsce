@@ -749,6 +749,16 @@ describe('glob: package.json files property', function () {
 		assert.deepStrictEqual(await list(cwd), ['package.json', 'src/a.js']);
 	});
 
+	it('should not include a root license file that an exclude pattern removes', () =>
+		filesTest(['src', '!LICENSE*'], { 'src/a.js': '', LICENSE: '', 'LICENSE.md': '' }, ['package.json', 'src/a.js']));
+
+	it('should include a root license file when exclude patterns do not match it', () =>
+		filesTest(['src', '!src/**/*.map'], { 'src/a.js': '', 'src/a.js.map': '', LICENSE: '' }, [
+			'LICENSE',
+			'package.json',
+			'src/a.js',
+		]));
+
 	it('should be ignored when a .vscodeignore file exists', async () => {
 		const cwd = createExtension(
 			{ '.vscodeignore': 'out/**', 'src/a.js': '', 'out/b.js': '' },

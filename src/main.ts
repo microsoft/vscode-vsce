@@ -82,7 +82,7 @@ module.exports = function (argv: string[]): void {
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--follow-symlinks', 'Recurse into symlinked directories instead of treating them as files')
 		.action(({ tree, yarn, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }) =>
-			main(ls({ tree, useYarn: yarn, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
+			main(ls({ tree, useYarn: yarn, dependencyEntryPoints: packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
 		);
 
 	program
