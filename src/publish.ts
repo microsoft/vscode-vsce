@@ -7,10 +7,10 @@ import { getGalleryAPI, read, getPublishedUrl, log, getHubUrl, patchOptionsWithM
 import { ManifestPackage, ManifestPublish } from './manifest';
 import { readVSIXPackage } from './zip';
 import { validatePublisher } from './validation';
-import { GalleryApi } from 'azure-devops-node-api/GalleryApi';
+import { IGalleryApi } from 'azure-devops-node-api/GalleryApi';
 import { basename, join } from 'path';
 import { tmpdir } from 'os';
-import { IterableBackoff, handleWhen, retry } from 'cockatiel';
+import { PUBLISH_RETRY_DELAYS, retryTransientErrors, retryUpload } from './publishRetry';
 import { getAzureCredentialAccessToken } from './auth';
 import { getOIDCCredential } from './oidc';
 import { createMultipartStream, runWithStreamError } from './multipart';
@@ -222,7 +222,20 @@ export interface IInternalPublishOptions {
 
 async function _publish(packagePath: string, sigzipPath: string | undefined, manifest: ManifestPublish, options: IInternalPublishOptions) {
 	const pat = await getPAT(manifest.publisher, options);
-	const api = await getGalleryAPI(pat);
+	await publishToGallery(await getGalleryAPI(pat), packagePath, sigzipPath, manifest, options);
+}
+
+/**
+ * Uploads a package to the Marketplace through `api`. Exported for tests, which pass their own `api` and `retryDelays`.
+ */
+export async function publishToGallery(
+	api: IGalleryApi,
+	packagePath: string,
+	sigzipPath: string | undefined,
+	manifest: ManifestPublish,
+	options: IInternalPublishOptions,
+	retryDelays: readonly number[] = PUBLISH_RETRY_DELAYS
+) {
 	const name = `${manifest.publisher}.${manifest.name}`;
 	const description = options.target
 		? `${name} (${options.target}) v${manifest.version}`
@@ -230,11 +243,9 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
 
 	log.info(`Publishing '${description}'...`);
 
-	let extension: PublishedExtension | null = null;
-
-	try {
+	const getPublishedExtension = async (): Promise<PublishedExtension | null> => {
 		try {
-			extension = await api.getExtension(
+			return await api.getExtension(
 				null,
 				manifest.publisher,
 				manifest.name,
@@ -242,53 +253,51 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
 				ExtensionQueryFlags.IncludeVersions
 			);
 		} catch (err: any) {
-			if (err.statusCode !== 404) {
+			if (err?.statusCode !== 404) {
 				throw err;
 			}
+			return null;
+		}
+	};
+
+	// Universal versions have no target platform, which the Marketplace can also return as null.
+	const isVersionPublished = (extension: PublishedExtension | null) =>
+		!!extension?.versions?.some(v => v.version === manifest.version && (v.targetPlatform ?? undefined) === options.target);
+
+	const skipOrThrowDuplicate = () => {
+		if (!options.skipDuplicate) {
+			throw new Error(`${description} already exists.`);
+		}
+		log.done(`Version ${manifest.version} is already published. Skipping publish.`);
+	};
+
+	try {
+		const extension = await retryTransientErrors(`Looking up '${name}'`, getPublishedExtension, retryDelays);
+
+		if (isVersionPublished(extension)) {
+			return skipOrThrowDuplicate();
 		}
 
-		if (extension && extension.versions) {
-			const versionExists = extension.versions.some(v =>
-				(v.version === manifest.version) &&
-				(v.targetPlatform === options.target));
+		const isUpdate = !!extension?.versions;
+		const upload = sigzipPath
+			? () => _publishSignedPackage(api, packagePath, sigzipPath, manifest)
+			: isUpdate
+				? () => withPackageStream(packagePath, stream => api.updateExtension(undefined, stream, manifest.publisher, manifest.name))
+				: () => withPackageStream(packagePath, stream => api.createExtension(undefined, stream));
 
-			if (versionExists) {
-				if (options.skipDuplicate) {
-					log.done(`Version ${manifest.version} is already published. Skipping publish.`);
-					return;
-				} else {
-					throw new Error(`${description} already exists.`);
-				}
+		const { conflict } = await retryUpload(
+			description,
+			async () => ensurePublished(await upload(), description),
+			async () => isVersionPublished(await getPublishedExtension()),
+			retryDelays
+		);
 
+		if (conflict) {
+			// Only a conflict on an unsigned update has been reported as an existing version.
+			if (isUpdate && !sigzipPath) {
+				return skipOrThrowDuplicate();
 			}
-
-			if (sigzipPath) {
-				ensurePublished(await _publishSignedPackage(api, packagePath, sigzipPath, manifest), description);
-			} else {
-				try {
-					ensurePublished(
-						await api.updateExtension(undefined, fs.createReadStream(packagePath), manifest.publisher, manifest.name),
-						description
-					);
-				} catch (err: any) {
-					if (err.statusCode === 409) {
-						if (options.skipDuplicate) {
-							log.done(`Version ${manifest.version} is already published. Skipping publish.`);
-							return;
-						} else {
-							throw new Error(`${description} already exists.`);
-						}
-					} else {
-						throw err;
-					}
-				}
-			}
-		} else {
-			if (sigzipPath) {
-				ensurePublished(await _publishSignedPackage(api, packagePath, sigzipPath, manifest), description);
-			} else {
-				ensurePublished(await api.createExtension(undefined, fs.createReadStream(packagePath)), description);
-			}
+			throw conflict;
 		}
 	} catch (err: any) {
 		const message = (err && err.message) || '';
@@ -322,35 +331,53 @@ function ensurePublished<T>(result: T | null | undefined, description: string): 
 	return result;
 }
 
-async function _publishSignedPackage(api: GalleryApi, packagePath: string, sigzipPath: string, manifest: ManifestPublish) {
+async function _publishSignedPackage(api: IGalleryApi, packagePath: string, sigzipPath: string, manifest: ManifestPublish) {
 	const extensionType = 'Visual Studio Code';
 
-	const publishWithRetry = retry(handleWhen(err => err.message.includes('timeout')), {
-		maxAttempts: 3,
-		backoff: new IterableBackoff([5_000, 10_000, 20_000])
-	});
+	const vsix = fs.createReadStream(packagePath);
+	const signature = fs.createReadStream(sigzipPath);
+	const form = createMultipartStream(
+		[
+			{ name: 'vsix', filename: basename(packagePath), stream: vsix },
+			{ name: 'sigzip', filename: basename(sigzipPath), stream: signature },
+		],
+		'0f411892-ef48-488f-89d3-4f0546e84723'
+	);
 
-	return await publishWithRetry.execute(async () => {
-		const form = createMultipartStream(
-			[
-				{ name: 'vsix', filename: basename(packagePath), stream: fs.createReadStream(packagePath) },
-				{ name: 'sigzip', filename: basename(sigzipPath), stream: fs.createReadStream(sigzipPath) },
-			],
-			'0f411892-ef48-488f-89d3-4f0546e84723'
+	try {
+		return await runWithStreamError(form, () =>
+			api.publishExtensionWithPublisherSignature(undefined, form, manifest.publisher, manifest.name, extensionType)
 		);
-
-		try {
-			return await runWithStreamError(form, () =>
-				api.publishExtensionWithPublisherSignature(undefined, form, manifest.publisher, manifest.name, extensionType)
-			);
-		} finally {
-			// Release the file handles when the request did not consume the whole form, which
-			// otherwise keeps the package locked until the process exits.
-			if (!form.readableEnded) {
-				form.destroy();
-			}
+	} finally {
+		// Release the file handles when the request did not consume the whole form, which
+		// otherwise keeps the package locked until the process exits.
+		if (!form.readableEnded) {
+			form.destroy();
 		}
-	});
+		await Promise.all([vsix, signature].map(closeFileStream));
+	}
+}
+
+async function withPackageStream<T>(packagePath: string, fn: (stream: fs.ReadStream) => Promise<T>): Promise<T> {
+	const stream = fs.createReadStream(packagePath);
+
+	try {
+		return await runWithStreamError(stream, () => fn(stream));
+	} finally {
+		await closeFileStream(stream);
+	}
+}
+
+/**
+ * Closes a file stream that a failed request may have left open, and waits until its handle is released so a
+ * retry or the temporary package cleanup does not race it (an open handle blocks deleting the file on Windows).
+ */
+async function closeFileStream(stream: fs.ReadStream): Promise<void> {
+	if (!stream.closed) {
+		const closed = new Promise<void>(resolve => stream.once('close', () => resolve()));
+		stream.destroy();
+		await closed;
+	}
 }
 
 /**
