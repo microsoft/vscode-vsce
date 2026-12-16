@@ -3,10 +3,10 @@ import * as path from 'path';
 import { minimatch } from 'minimatch';
 import { log } from './util';
 
-/** Where to read a package and where Node should find it in the extension. */
-export interface PackagedFolder {
-	readonly realPath: string;
-	readonly packagedPath: string;
+export interface IDependencyFolder {
+	readonly dir: string;
+	/** Where `dir` goes inside the extension folder of the package. */
+	readonly prefix: string;
 	readonly ignore?: string[];
 }
 

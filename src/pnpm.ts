@@ -4,7 +4,7 @@ import * as path from 'path';
 import * as semver from 'semver';
 import { promisify } from 'util';
 import { convertPathToPattern } from 'tinyglobby';
-import { exists, findPnpmWorkspace, PackagedFolder } from './packageManager';
+import { exists, findPnpmWorkspace, IDependencyFolder } from './packageManager';
 
 interface PackageJson {
 	readonly name: string;
@@ -291,18 +291,18 @@ function getIgnores(folder: string, stores: Set<string>): string[] {
  * A VSIX has no symlinks. Turn the installed production graph into a regular
  * node_modules tree, without copying the virtual store or mutating the install.
  */
-export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): Promise<PackagedFolder[]> {
+export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): Promise<IDependencyFolder[]> {
 	const realPath = await fs.realpath(cwd);
 	const workspace = await findPnpmWorkspace(realPath);
 	const { stores, hasMetadata } = await getInstall(realPath, workspace);
 	if (entryPoints?.length === 0) {
-		return [{ realPath, packagedPath: cwd, ignore: getIgnores(realPath, stores) }];
+		return [{ dir: realPath, prefix: '', ignore: getIgnores(realPath, stores) }];
 	}
 	// Linked-only workspaces and copied installations may have no pnpm metadata.
 	const project = hasMetadata ? await listProductionDependencies(realPath, workspace) : undefined;
 	const graph = await getInstalledGraph(realPath, workspace ?? realPath, project, entryPoints);
 	return layoutPnpmPackages(graph, cwd).map(({ source, packagedPath }) => ({
-		realPath: source.realPath, packagedPath, ignore: getIgnores(source.realPath, stores),
+		dir: source.realPath, prefix: path.relative(cwd, packagedPath), ignore: getIgnores(source.realPath, stores),
 	}));
 }
 

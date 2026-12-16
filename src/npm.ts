@@ -4,7 +4,7 @@ import * as cp from 'child_process';
 import { promisify } from 'util';
 import { CancellationToken, nonnull } from './util';
 import { parsePackageSpec } from './packageSpec';
-import type { PackagedFolder, PackageManagerName } from './packageManager';
+import type { IDependencyFolder, PackageManagerName } from './packageManager';
 import { getPnpmDependencies } from './pnpm';
 
 const exists = (file: string) =>
@@ -74,6 +74,12 @@ interface NpmListNode {
 	readonly peerDependencies?: Record<string, string>;
 	/** The installed dependencies, listed only where `npm list` first reaches the package. */
 	readonly dependencies?: Record<string, NpmListNode>;
+}
+
+/** A folder whose packages are packaged under `packagedPath`. */
+interface PackagedFolder {
+	readonly realPath: string;
+	readonly packagedPath: string;
 }
 
 // Unlike `fs.promises.realpath`, this resolves only links, the way npm does
@@ -334,19 +340,142 @@ async function getYarnDependencies(cwd: string, packagedDependencies?: string[])
 	return [...result];
 }
 
+function isInside(folder: string, file: string): boolean {
+	const relative = path.relative(folder, file);
+	return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+const isInNodeModules = (relativePath: string) => relativePath.split(path.sep)[0] === 'node_modules';
+
+/**
+ * Maps the folders listed for a dependency tree to where they go in the package.
+ *
+ * In an npm workspace, `npm list` run in the extension folder lists the workspace root first, then a
+ * link to the extension itself, the dependencies hoisted to the root `node_modules` folder and the
+ * dependencies nested in workspace packages. Each of those is placed where Node.js resolves it from
+ * the packaged extension: at its path in the root `node_modules` folder, or nested in the folder of
+ * its parent. Folders inside the extension folder keep their path.
+ */
+export async function getDependencyFolders(cwd: string, dirs: string[]): Promise<IDependencyFolder[]> {
+	const prefixesByDir = new Map<string, string[]>();
+	// Prefixes of the folders placed so far, by real path
+	const placed = new Map<string, string[]>();
+
+	const place = (dir: string, realDir: string, prefixes: string[]) => {
+		prefixesByDir.set(dir, prefixes);
+		placed.set(realDir, [...(placed.get(realDir) ?? []), ...prefixes]);
+	};
+
+	const nestedPrefixes = (realDir: string): string[] => {
+		for (let parent = path.dirname(realDir); parent !== path.dirname(parent); parent = path.dirname(parent)) {
+			const relative = path.relative(parent, realDir);
+			const prefixes = placed.get(parent);
+
+			if (prefixes && isInNodeModules(relative)) {
+				return prefixes.map(prefix => path.join(prefix, relative));
+			}
+		}
+		return [];
+	};
+
+	const outside = dirs.filter(dir => !isInside(cwd, dir));
+
+	if (outside.length > 0) {
+		const realCwd = await fs.promises.realpath(cwd);
+		const realDirs = new Map(await Promise.all(outside.map(async dir => [dir, await fs.promises.realpath(dir)] as const)));
+		const nested: string[] = [];
+		let workspaceRoot: string | undefined;
+		let listsExtension = dirs.some(dir => path.relative(cwd, dir) === '');
+
+		for (const dir of outside) {
+			const realDir = realDirs.get(dir)!;
+			const fromCwd = path.relative(realCwd, realDir);
+			const fromRoot = workspaceRoot === undefined ? undefined : path.relative(workspaceRoot, dir);
+
+			if (realDir === realCwd) {
+				listsExtension = true;
+			} else if (dir === dirs[0] && isInside(realDir, realCwd)) {
+				workspaceRoot = dir;
+			} else if (isInNodeModules(fromCwd)) {
+				// The extension folder was given through a symbolic link
+				place(dir, realDir, [fromCwd]);
+			} else if (fromRoot !== undefined && isInNodeModules(fromRoot)) {
+				place(dir, realDir, [fromRoot]);
+			} else {
+				nested.push(dir);
+			}
+		}
+
+		if (workspaceRoot !== undefined && !listsExtension) {
+			throw new Error(
+				`npm did not list the dependencies of the extension in the workspace '${workspaceRoot}'. Install them with the 'hoisted', 'nested' or 'shallow' npm install strategy, or package without them using --no-dependencies.`
+			);
+		}
+
+		// Parents have shorter real paths than the dependencies nested in them
+		for (const dir of nested.sort((a, b) => realDirs.get(a)!.length - realDirs.get(b)!.length)) {
+			const prefixes = nestedPrefixes(realDirs.get(dir)!);
+
+			if (prefixes.length === 0) {
+				throw new Error(`Could not find where to package the dependency '${dir}', which is outside of the extension folder.`);
+			}
+
+			place(dir, realDirs.get(dir)!, prefixes);
+		}
+	}
+
+	const folders: IDependencyFolder[] = [];
+	const dirsByPrefix = new Map<string, string>();
+
+	for (const dir of dirs) {
+		let prefixes = prefixesByDir.get(dir) ?? [];
+		let source = dir;
+
+		if (isInside(cwd, dir)) {
+			// A workspace package inside the extension folder takes its nested dependencies along
+			const relative = path.relative(cwd, dir);
+			const nestedInPlaced = placed.size > 0 ? nestedPrefixes(await fs.promises.realpath(dir)) : [];
+			prefixes = nestedInPlaced.length > 0 ? nestedInPlaced : [relative];
+			source = path.join(cwd, relative);
+		}
+
+		for (const prefix of prefixes) {
+			const existing = dirsByPrefix.get(prefix);
+
+			if (existing === undefined) {
+				dirsByPrefix.set(prefix, source);
+				folders.push({ dir: source, prefix });
+			} else if (existing !== source) {
+				throw new Error(
+					`Dependencies '${existing}' and '${source}' would both be packaged in '${prefix || '.'}'. Use the same version of this dependency in the workspace, or bundle the extension and package it with --no-dependencies.`
+				);
+			}
+		}
+	}
+
+	if (!dirsByPrefix.has('')) {
+		folders.unshift({ dir: cwd, prefix: '' });
+	}
+
+	return folders;
+}
+
 export async function getDependencies(
 	cwd: string,
 	manager: PackageManagerName,
 	includeDependencies: boolean,
 	packagedDependencies?: string[]
-): Promise<PackagedFolder[]> {
+): Promise<IDependencyFolder[]> {
 	if (manager === 'pnpm') {
 		return getPnpmDependencies(cwd, includeDependencies ? packagedDependencies : []);
 	}
-	const folders = !includeDependencies ? [cwd]
-		: manager === 'yarn' ? await getYarnDependencies(cwd, packagedDependencies)
+	if (!includeDependencies) {
+		return [{ dir: cwd, prefix: '' }];
+	}
+	const folders = manager === 'yarn'
+		? await getYarnDependencies(cwd, packagedDependencies)
 		: await getNpmDependencies(cwd);
-	return folders.map(folder => ({ realPath: folder, packagedPath: folder }));
+	return getDependencyFolders(cwd, folders);
 }
 
 export function getLatestVersion(name: string, cancellationToken?: CancellationToken): Promise<string> {

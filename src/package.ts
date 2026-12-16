@@ -25,7 +25,7 @@ import {
 	validateExtensionDependencies,
 } from './validation';
 import { getDependencies, getInstalledPackageVersion } from './npm';
-import { getPackageManager, PackagedFolder, PackageManagerOptions } from './packageManager';
+import { getPackageManager, IDependencyFolder, PackageManagerOptions } from './packageManager';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
@@ -44,14 +44,14 @@ function isDefaultLicenseFile(filePath: string): boolean {
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly contents: Buffer | string;
 }
 
 export interface ILocalFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly localPath: string;
 }
 
@@ -1758,14 +1758,13 @@ const defaultIgnore = [
  * Directories that `excludesDirectory` returns true for, given their path relative to `cwd`, are
  * hidden from the crawler so it doesn't read them at all.
  */
-function createCrawlerFileSystem(cwd: string, folder: PackagedFolder, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
+function createCrawlerFileSystem(cwd: string, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
 	const isIncluded = (entry: fs.Dirent, dir: string) => {
 		if (!entry.isDirectory()) {
 			return true;
 		}
 
-		const packagedDir = folder.realPath === folder.packagedPath ? dir : path.join(folder.packagedPath, path.relative(folder.realPath, dir));
-		const relativePath = path.relative(cwd, path.join(packagedDir, entry.name)).replace(/\\/g, '/');
+		const relativePath = path.relative(cwd, path.join(dir, entry.name)).replace(/\\/g, '/');
 
 		// Files below `cwd` or its parents (`''`, `..`, `../..`) aren't listed under that path, as `..`
 		// resolves away, so they can't be excluded by it. A dependency root can be a parent of `cwd`.
@@ -1806,33 +1805,38 @@ function asFile(entry: fs.Dirent): fs.Dirent {
  */
 const caseSensitiveMatch = process.platform !== 'win32' && process.platform !== 'darwin';
 
+interface ICollectedFile {
+	/** Path inside the extension folder of the package, using `/` separators. */
+	readonly path: string;
+	readonly localPath: string;
+}
+
 async function collectAllFiles(
-	cwd: string,
-	folders: PackagedFolder[],
+	folders: IDependencyFolder[],
 	followSymlinks: boolean,
 	excludesDirectory: (relativePath: string) => boolean
-): Promise<ILocalFile[]> {
-	// Excluded directories are only skipped when symlinks aren't followed: the crawler reads a
-	// followed symlinked directory through its real path, not the path its files are listed under.
-	const promises = folders.map(folder =>
-		glob('**', {
-			cwd: folder.realPath,
+): Promise<ICollectedFile[]> {
+	const promises = folders.map(({ dir, prefix, ignore }) => {
+		const packagedPrefix = prefix.replace(/\\/g, '/');
+		// Excluded directories are only skipped when symlinks aren't followed: the crawler reads a
+		// followed symlinked directory through its real path, not the path its files are listed under.
+		// Directories are matched at their path in the package, like the files in them.
+		const fileSystem = followSymlinks
+			? undefined
+			: createCrawlerFileSystem(dir, relativePath => excludesDirectory(path.posix.join(packagedPrefix, relativePath)));
+
+		return glob('**', {
+			cwd: dir,
 			onlyFiles: true,
 			followSymbolicLinks: followSymlinks,
-			fs: followSymlinks ? undefined : createCrawlerFileSystem(cwd, folder, excludesDirectory),
+			fs: fileSystem,
 			caseSensitiveMatch,
 			dot: true,
-			ignore: folder.ignore ?? ['node_modules/**'],
-		}).then(files => files.map(file => {
-			const packagedPath = path.join(folder.packagedPath, file);
-			const localPath = path.join(folder.realPath, file);
-			return {
-				path: path.relative(cwd, packagedPath).replace(/\\/g, '/'),
-				localPath,
-				...(localPath !== packagedPath ? { originalPath: packagedPath } : {}),
-			};
-		}))
-	);
+			ignore: ignore ?? ['node_modules/**'],
+		}).then(files =>
+			files.map(f => ({ path: path.join(prefix, f).replace(/\\/g, '/'), localPath: path.join(dir, f) }))
+		);
+	});
 
 	return Promise.all(promises).then(util.flatten);
 }
@@ -1893,7 +1897,7 @@ async function collectFiles(
 	cwd: string,
 	manifest: ManifestPackage,
 	options: IListFilesOptions
-): Promise<ILocalFile[]> {
+): Promise<ICollectedFile[]> {
 	const { ignoreFile, packagedDependencies, followSymlinks = false } = options;
 	const readmePath = options.readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
@@ -1920,7 +1924,7 @@ async function collectFiles(
 	const manager = await getPackageManager(cwd, manifest, options, options.dependencies !== false);
 	const folders = await getDependencies(cwd, manager, options.dependencies !== false, packagedDependencies);
 	const allFiles = (
-		await collectAllFiles(cwd, folders, followSymlinks, rules.excludesDirectory)
+		await collectAllFiles(folders, followSymlinks, rules.excludesDirectory)
 	).filter(f => !/\r$/m.test(f.path));
 	const included = allFiles.filter(f => rules.includes(f.path));
 
@@ -1946,13 +1950,14 @@ async function collectFiles(
  * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
  * LICENSE.txt can't clash with another added license file.
  */
-async function includeDefaultLicenseFile(allFiles: ILocalFile[], included: ILocalFile[]): Promise<ILocalFile[]> {
-	if (included.some(file => isDefaultLicenseFile(file.path))) {
+async function includeDefaultLicenseFile(allFiles: ICollectedFile[], included: ICollectedFile[]): Promise<ICollectedFile[]> {
+	if (included.some(f => isDefaultLicenseFile(f.path))) {
 		return included;
 	}
 
-	const licenses = allFiles.filter(file => isDefaultLicenseFile(file.path));
-	for (const file of licenses.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) {
+	const licenseFiles = allFiles.filter(f => isDefaultLicenseFile(f.path)).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+	for (const file of licenseFiles) {
 		const stat = await fs.promises.stat(file.localPath).catch(() => undefined);
 
 		if (stat?.isFile()) {
@@ -2074,8 +2079,12 @@ export function collect(manifest: ManifestPackage, options: IPackageOptions = {}
 	const ignoreFile = options.ignoreFile || undefined;
 	const processors = createDefaultProcessors(manifest, options);
 
-	return collectFiles(cwd, manifest, { ...options, packagedDependencies, ignoreFile }).then(collected => {
-		const files = collected.map(f => ({ ...f, path: util.filePathToVsixPath(f.path) }));
+	return collectFiles(cwd, manifest, { ...options, packagedDependencies, ignoreFile }).then(collectedFiles => {
+		const files = collectedFiles.map(f => {
+			// A dependency packaged in another place than it is read from, like one hoisted in an npm workspace
+			const packagedPath = path.join(cwd, f.path);
+			return { path: util.filePathToVsixPath(f.path), localPath: f.localPath, ...(packagedPath !== f.localPath && { originalPath: packagedPath }) };
+		});
 
 		return processFiles(processors, files);
 	});

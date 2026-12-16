@@ -705,6 +705,29 @@ describe('glob: skipping ignored directories', function () {
 
 		assert.deepStrictEqual(await list(cwd, { dependencies: true, useYarn: false }), ['package.json', 'src/a.js']);
 	});
+
+	it('should match the directories of hoisted dependencies at their path in the package', async function () {
+		const manifest = { ...defaultManifest, name: 'ext', dependencies: { dep: '1.0.0' } };
+		const cwd = createExtension({}, { dirName: 'ext', manifest });
+		const root = path.dirname(cwd);
+		createTree(root, {
+			'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['ext'] }),
+			'node_modules/dep/package.json': JSON.stringify({ name: 'dep', version: '1.0.0' }),
+			'node_modules/dep/lib/a.js': '',
+			'node_modules/dep/docs/a.md': '',
+		});
+
+		if (!createSymlink(cwd, path.join(root, 'node_modules', 'ext'), 'junction')) {
+			this.skip();
+		}
+
+		// `../**` matches where `node_modules/dep/lib` is read from, but not where it is packaged
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), '../**\nnode_modules/dep/docs/**\n');
+		const { files, readDirectories } = await listAndReadDirectories(cwd, { dependencies: true, useYarn: false });
+
+		assert.deepStrictEqual(files, ['node_modules/dep/lib/a.js', 'node_modules/dep/package.json', 'package.json']);
+		assert.ok(!readDirectories.includes('../node_modules/dep/docs'), readDirectories.join('\n'));
+	});
 });
 
 describe('glob: package.json files property', function () {
