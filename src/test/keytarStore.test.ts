@@ -46,6 +46,8 @@ describe('Default credential store migration', () => {
 	let questions: string[];
 	let lookups: string[];
 	let response: string;
+	let patAnswer: string | undefined;
+	let confirmAnswer: string;
 	let originalStoreEnvironment: string | undefined;
 	const originalFileOpen = FileStore.open;
 	const originalKeytarOpen = KeytarStore.open;
@@ -54,6 +56,7 @@ describe('Default credential store migration', () => {
 	const originalWarn = util.log.warn;
 	const originalInfo = util.log.info;
 	const readDescriptor = Object.getOwnPropertyDescriptor(util, 'read')!;
+	const securityRolesDescriptor = Object.getOwnPropertyDescriptor(util, 'getSecurityRolesAPI')!;
 
 	beforeEach(async () => {
 		directory = fs.mkdtempSync(path.join(tmpdir(), 'vsce-default-store-test-'));
@@ -63,6 +66,8 @@ describe('Default credential store migration', () => {
 		questions = [];
 		lookups = [];
 		response = 'y';
+		patAnswer = undefined;
+		confirmAnswer = 'n';
 		originalStoreEnvironment = process.env.VSCE_STORE;
 		delete process.env.VSCE_STORE;
 		FileStore.open = async () => fileStore;
@@ -86,10 +91,19 @@ describe('Default credential store migration', () => {
 			value: async (question: string) => {
 				questions.push(question);
 				if (question.startsWith('Personal Access Token')) {
+					const answer = patAnswer;
+					patAnswer = undefined;
+					if (answer !== undefined) {
+						return answer;
+					}
 					throw new ManualPatRequested();
 				}
-				return 'n';
+				return confirmAnswer;
 			},
+		});
+		Object.defineProperty(util, 'getSecurityRolesAPI', {
+			...securityRolesDescriptor,
+			value: async () => assert.fail('Unexpected Marketplace request'),
 		});
 	});
 
@@ -101,6 +115,7 @@ describe('Default credential store migration', () => {
 		util.log.warn = originalWarn;
 		util.log.info = originalInfo;
 		Object.defineProperty(util, 'read', readDescriptor);
+		Object.defineProperty(util, 'getSecurityRolesAPI', securityRolesDescriptor);
 		if (originalStoreEnvironment === undefined) {
 			delete process.env.VSCE_STORE;
 		} else {
@@ -196,6 +211,21 @@ describe('Default credential store migration', () => {
 		assert.ok(questions[0].startsWith('Personal Access Token'));
 	});
 
+	it('fails clearly without saving anything when no PAT is entered', async () => {
+		patAnswer = '';
+		await assert.rejects(getPAT('missing', {}), /Missing Personal Access Token for publisher 'missing'.*--pat.*VSCE_PAT/);
+		assert.strictEqual(keyring.passwords.size, 0);
+	});
+
+	it('keeps the saved PAT when an overwriting login enters no PAT', async () => {
+		keyring.passwords.set('publisher', 'current-secret');
+		confirmAnswer = 'y';
+		patAnswer = '';
+		await assert.rejects(loginPublisher('publisher'), /Missing Personal Access Token for publisher 'publisher'/);
+		assert.strictEqual(keyring.passwords.get('publisher'), 'current-secret');
+		assert.deepStrictEqual(keyring.operations, ['find']);
+	});
+
 	it('keeps the existing plaintext-file migration working without looking up keytar entries', async () => {
 		await fileStore.add({ name: 'file-publisher', pat: 'file-secret' });
 		assert.strictEqual((await getPublisher('file-publisher')).pat, 'file-secret');
@@ -238,6 +268,28 @@ describe('Default credential store migration', () => {
 		assert.ok(output.some(line => line.includes('secret-tool is not installed')));
 		assert.strictEqual(questions.length, 1);
 		assert.ok(questions[0].startsWith('Personal Access Token'));
+	});
+});
+
+describe('read', () => {
+	let originalTests: string | undefined;
+
+	beforeEach(() => {
+		originalTests = process.env.VSCE_TESTS;
+		process.env.VSCE_TESTS = '1';
+	});
+
+	afterEach(() => {
+		if (originalTests === undefined) {
+			delete process.env.VSCE_TESTS;
+		} else {
+			process.env.VSCE_TESTS = originalTests;
+		}
+	});
+
+	it('confirms questions but never invents a secret in non-interactive runs', async () => {
+		assert.strictEqual(await util.read('Continue? [y/N] '), 'y');
+		assert.strictEqual(await util.read('Personal Access Token:', { silent: true, replace: '*' }), '');
 	});
 });
 
