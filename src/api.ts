@@ -78,17 +78,21 @@ export function publish(options: IPublishOptions = {}): Promise<any> {
 	return _publish(options);
 }
 
+function listOptions(options: IListFilesOptions) {
+	return {
+		...options,
+		useYarn: options.packageManager === PackageManager.Yarn,
+		usePnpm: options.packageManager === PackageManager.Pnpm,
+		dependencies: options.packageManager !== PackageManager.None,
+	};
+}
+
 /**
  * Lists the files included in the extension's package.
  * @public
  */
 export function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
-	return _listFiles({
-		...options,
-		useYarn: options.packageManager === PackageManager.Yarn,
-		usePnpm: options.packageManager === PackageManager.Pnpm,
-		dependencies: options.packageManager !== PackageManager.None,
-	});
+	return _listFiles(listOptions(options));
 }
 
 /**
@@ -99,12 +103,7 @@ export function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
  * @public
  */
 export function listFileEntries(options: IListFilesOptions = {}): Promise<IListFile[]> {
-	return _listFileEntries({
-		...options,
-		useYarn: options.packageManager === PackageManager.Yarn,
-		usePnpm: options.packageManager === PackageManager.Pnpm,
-		dependencies: options.packageManager !== PackageManager.None,
-	});
+	return _listFileEntries(listOptions(options));
 }
 
 /**

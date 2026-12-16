@@ -190,7 +190,7 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 		// Validate marketplace requirements before prepublish to avoid unnecessary work
 		validateManifestForPublishing(manifest, options);
 
-		await prepublish(cwd, manifest, options.useYarn, options.usePnpm);
+		await prepublish(cwd, manifest, options);
 		await versionBump(options);
 
 		if (options.targets) {
