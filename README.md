@@ -64,15 +64,25 @@ Supported package managers:
 
 - `npm >=6`
 - `yarn >=1 <2`
-- `pnpm >=11` (tested with 11.28.8 and 12.15.0)
+- `pnpm >=11`
 
 ### pnpm
 
-`vsce` uses pnpm when you pass `--pnpm`, when `package.json` has `"vsce": { "pnpm": true }`, or when it finds a `pnpm-workspace.yaml` or `pnpm-lock.yaml` in the extension folder or in a parent folder (it stops at a nearer `package-lock.json`, `npm-shrinkwrap.json` or `yarn.lock`). It reads the production dependencies with `pnpm list --prod --json --depth Infinity --filter .`, so it works for workspace members and standalone projects, with the isolated and the hoisted (`nodeLinker: hoisted`) layout.
+Run `vsce package --pnpm` from the extension folder. `vsce ls` and `vsce publish` also accept `--pnpm`. To make this the default, set `"vsce": { "pnpm": true }` in `package.json`.
 
-In the package, dependencies are always laid out like npm would install them: each package goes in the highest `node_modules` folder where every package that needs it finds the right version, and is only nested when another version is already there. When there are several versions of a package, the top-level folder goes to the version the extension depends on, or else to the one most packages depend on. It doesn't matter where pnpm installed them. Optional dependencies that pnpm didn't install (for example binaries for other platforms) are left out. pnpm must be installed: `vsce` uses the pnpm that started it (for example `pnpm exec vsce`), then `pnpm` on `PATH`, then `corepack pnpm`.
+If you don't specify a package manager, the CLI checks for Yarn in the extension folder first. It then looks for `pnpm-workspace.yaml` or `pnpm-lock.yaml` in that folder and its parents. A nearer `package-lock.json`, `npm-shrinkwrap.json` or `yarn.lock` stops the search.
 
-When using the API, `listFileEntries({ packageManager: PackageManager.Pnpm })` returns each file's path in the package (`path`) and its path on disk (`localPath`), which can be outside the extension folder.
+vsce uses the pnpm that started it, then `pnpm` on `PATH`, then `corepack pnpm`. It runs `vscode:prepublish` with pnpm and packages installed production dependencies, including optional ones. Both isolated and hoisted installs work. The VSIX contains a regular `node_modules` tree, with nested copies where versions conflict.
+
+The listing API defaults to npm. For pnpm workspaces, use `listFileEntries` rather than assuming each file lives under the extension folder:
+
+```ts
+import { listFileEntries, PackageManager } from '@vscode/vsce';
+
+const files = await listFileEntries({ cwd: extensionPath, packageManager: PackageManager.Pnpm });
+```
+
+Read each file from `localPath` on disk and use `path` as its destination relative to the extension root. Several destinations can refer to the same file on disk.
 
 ## Configuration
 
