@@ -302,7 +302,7 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
  * the gallery API resolves a 404 response to a null result instead of rejecting, so without this check
  * an upload the Marketplace rejected would be reported as published.
  */
-export function ensurePublished<T>(result: T | null | undefined, description: string): T {
+function ensurePublished<T>(result: T | null | undefined, description: string): T {
 	if (result === null || result === undefined) {
 		throw new Error(
 			`Failed to publish ${description}: the Marketplace did not return the published extension, so the upload was most likely rejected (for example because the publisher or extension was not found).`
