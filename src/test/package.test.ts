@@ -3432,17 +3432,19 @@ describe('@vscode/vsce-sign loading', function () {
 
 	let testDir: string;
 	let vsixPath: string;
+	let signedVsixPath: string;
 
 	beforeEach(() => {
 		testDir = fs.mkdtempSync(path.join(fixture(''), 'vsce-test-'));
 		fs.cpSync(fixture('manifestFiles'), testDir, { recursive: true });
 		vsixPath = path.join(testDir, 'test.vsix');
+		signedVsixPath = path.join(testDir, 'signed.vsix');
 	});
 
 	afterEach(() => fs.rmSync(testDir, { recursive: true, force: true }));
 
-	// Runs the public API in a fresh Node process where '@vscode/vsce-sign' resolves to `redirect`, then
-	// packages and calls every signing helper. Returns each helper's error message, or 'ok'.
+	// Runs the public API in a fresh Node process where '@vscode/vsce-sign' resolves to `redirect`: packages
+	// without signing, then tries each way to sign. Returns each attempt's error message, or 'ok'.
 	function runWithVsceSign(redirect: string): Record<string, string> {
 		const script = `
 			const Module = require('module');
@@ -3455,11 +3457,14 @@ describe('@vscode/vsce-sign loading', function () {
 			const vsix = ${JSON.stringify(vsixPath)};
 			(async () => {
 				await api.createVSIX({ cwd: ${JSON.stringify(testDir)}, packagePath: vsix, allowMissingRepository: true });
+				const bumpAndSign = { cwd: ${JSON.stringify(testDir)}, version: '1.0.1', gitTagVersion: false, signTool: vsix };
 				const calls = {
 					generateManifest: () => sign.generateManifest(vsix),
 					createSignatureArchive: () => sign.createSignatureArchive(vsix, vsix),
 					verifySignature: () => sign.verifySignature(vsix, vsix, vsix),
 					signPackage: () => sign.signPackage(vsix, vsix),
+					createVSIXWithSignTool: () => api.createVSIX({ ...bumpAndSign, packagePath: ${JSON.stringify(signedVsixPath)} }),
+					publishWithSignTool: () => api.publish({ ...bumpAndSign, pat: 'fake-pat' }),
 				};
 				const results = {};
 				for (const [name, call] of Object.entries(calls)) {
@@ -3476,7 +3481,9 @@ describe('@vscode/vsce-sign loading', function () {
 		});
 
 		assert.strictEqual(result.status, 0, result.stderr);
-		assert.ok(fs.existsSync(vsixPath), 'the package should be created');
+		assert.ok(fs.existsSync(vsixPath), 'the unsigned package should be created');
+		assert.ok(!fs.existsSync(signedVsixPath), 'nothing should be packaged when signing cannot work');
+		assert.strictEqual(JSON.parse(fs.readFileSync(path.join(testDir, 'package.json'), 'utf-8')).version, '1.0.0', 'the version should not be bumped when signing cannot work');
 		return JSON.parse(result.stdout.split('RESULTS')[1]);
 	}
 

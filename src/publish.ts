@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as semver from 'semver';
 import { ExtensionQueryFlags, PublishedExtension } from 'azure-devops-node-api/interfaces/GalleryInterfaces';
-import { pack, readManifest, versionBump, prepublish, signPackage, createSignatureArchive } from './package';
+import { pack, readManifest, versionBump, prepublish, signPackage, createSignatureArchive, loadVsceSign } from './package';
 import { getPublisher } from './store';
 import { getGalleryAPI, read, getPublishedUrl, log, getHubUrl, patchOptionsWithManifest } from './util';
 import { ManifestPackage, ManifestPublish } from './manifest';
@@ -107,6 +107,11 @@ type AuthenticationOptions = Pick<IPublishOptions, 'pat' | 'azureCredential' | '
 
 export async function publish(options: IPublishOptions = {}): Promise<any> {
 	validateAuthenticationOptions(options);
+
+	if (options.signTool) {
+		// Fail before running scripts, bumping the version or uploading if signing can't work.
+		loadVsceSign();
+	}
 
 	if (options.packagePath) {
 		if (options.version) {

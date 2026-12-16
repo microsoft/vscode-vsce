@@ -19,7 +19,7 @@ In order to save credentials safely, this project uses [`@napi-rs/keyring`](http
 
 ### Signing
 
-The signing commands (`generate-manifest`, `verify-signature` and `--sign-tool`) use [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), which is an optional dependency. It is installed by default; if it can't be installed on your platform, or you install with `--omit=optional`, packaging and publishing still work and only the signing commands fail.
+Signing (`--sign-tool`, `generate-manifest`, `verify-signature`, and `publish` with `--manifestPath` and `--signaturePath`) uses [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), an optional dependency that npm installs by default. If it can't be installed, for example because it doesn't support your platform, the rest of `vsce` still works and only signing fails. Publishing with a signature archive made elsewhere (`--sigzipPath`) doesn't need it.
 
 ### Upgrading saved PATs
 

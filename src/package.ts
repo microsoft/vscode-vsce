@@ -26,7 +26,6 @@ import {
 import { detectYarn, getDependencies } from './npm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
-import type * as VsceSign from '@vscode/vsce-sign';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
 import { parsePackageSpec } from './packageSpec';
 
@@ -1994,13 +1993,24 @@ export async function pack(options: IPackageOptions = {}): Promise<IPackageResul
 	return { manifest, packagePath, files };
 }
 
-// @vscode/vsce-sign is an optional dependency, so load it only when a signing command needs it.
-function loadVsceSign(): typeof VsceSign {
+// The parts of @vscode/vsce-sign that vsce uses. It is an optional dependency, so vsce must build without its types.
+interface IVsceSign {
+	generateManifest(vsixFilePath: string, manifestFilePath?: string): Promise<string>;
+	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<{ readonly code: string; readonly output?: string }>;
+	zip(manifestFilePath: string, signatureFilePath: string, signatureArchiveFilePath?: string): Promise<string>;
+	readonly ExtensionSignatureVerificationCode: { readonly Success: string };
+}
+
+// Load @vscode/vsce-sign only when signing, so everything else works without it.
+export function loadVsceSign(): IVsceSign {
 	try {
 		require.resolve('@vscode/vsce-sign');
-	} catch (err) {
+	} catch (err: any) {
+		if (err?.code !== 'MODULE_NOT_FOUND') {
+			throw err;
+		}
 		throw new Error(
-			`Signing requires the optional dependency '@vscode/vsce-sign', which is not installed. Install it with 'npm install @vscode/vsce-sign' and try again.`,
+			`Signing requires the optional dependency '@vscode/vsce-sign', which is not installed. Install it where @vscode/vsce is installed, for example with 'npm install @vscode/vsce-sign' (add '-g' for a global install), and try again.`,
 			{ cause: err }
 		);
 	}
@@ -2063,6 +2073,11 @@ export async function createSignatureArchive(manifestFile: string, signatureFile
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
+	if (options.signTool) {
+		// Fail before running scripts or bumping the version if signing can't work.
+		loadVsceSign();
+	}
+
 	const cwd = options.cwd || process.cwd();
 	const manifest = await readManifest(cwd);
 	util.patchOptionsWithManifest(options, manifest);
