@@ -15,7 +15,7 @@ import {
 	versionBump,
 	VSIX,
 	LicenseProcessor,
-	printAndValidatePackagedFiles, pack,
+	printAndValidatePackagedFiles, pack, ls,
 	generateManifest,
 	verifySignature,
 	createSignatureArchive,
@@ -3854,5 +3854,94 @@ describe('@vscode/vsce-sign loading', function () {
 			assert.match(message, /^Cannot find module '\.\/missing-internal-module'/, name);
 		}
 		assert.doesNotMatch(prebuiltSignature, /missing-internal-module/);
+	});
+});
+
+describe('ls', function () {
+	this.timeout(60_000);
+
+	let cwd: string;
+
+	function createExtension(manifest: Partial<ManifestPackage>, fixtureName?: string): void {
+		cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-ls-'));
+		if (fixtureName) {
+			fs.cpSync(fixture(fixtureName), cwd, { recursive: true });
+		}
+		const base = fixtureName ? JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8')) : { name: 'uuid', publisher: 'joaomoreno', version: '1.0.0', engines: { vscode: '*' } };
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ ...base, ...manifest }));
+		fs.writeFileSync(path.join(cwd, 'README.md'), '# uuid');
+	}
+
+	async function listedFiles(options: Parameters<typeof ls>[0] = {}): Promise<string[]> {
+		const originalCwd = process.cwd();
+		const originalLog = console.log;
+		const lines: string[] = [];
+		console.log = (value: string) => lines.push(...value.split('\n'));
+		process.chdir(cwd);
+		try {
+			await ls(options);
+		} finally {
+			console.log = originalLog;
+			process.chdir(originalCwd);
+		}
+		return lines.sort();
+	}
+
+	const packagedModules = (files: string[]) => [...new Set(files.map(f => /^node_modules\/([^/]+)\//.exec(f)?.[1]).filter(Boolean))].sort();
+
+	afterEach(() => fs.promises.rm(cwd, { recursive: true, force: true }));
+
+	it('should use vsce.dependencies from package.json', async () => {
+		// not installed, so dependency detection would fail
+		createExtension({ dependencies: { 'missing-dependency': '1.0.0' }, vsce: { dependencies: false } });
+		assert.deepStrictEqual(await listedFiles(), ['README.md', 'package.json']);
+	});
+
+	it('should prefer command line options over package.json', async () => {
+		createExtension({ dependencies: { 'missing-dependency': '1.0.0' }, vsce: { dependencies: false } });
+		await throws(() => listedFiles({ dependencies: true }));
+	});
+
+	it('should use vsce.ignoreFile from package.json', async () => {
+		createExtension({ vsce: { ignoreFile: '.customignore' } });
+		fs.writeFileSync(path.join(cwd, '.customignore'), 'secret.txt');
+		fs.writeFileSync(path.join(cwd, 'secret.txt'), 'secret');
+		assert.deepStrictEqual(await listedFiles(), ['.customignore', 'README.md', 'package.json']);
+	});
+
+	it('should use vsce.dependencyEntryPoints from package.json like package does', async () => {
+		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
+		const manifest = await readManifest(cwd);
+		const packaged = await collect(manifest, { cwd, dependencyEntryPoints: ['isexe'] });
+
+		assert.deepStrictEqual(packagedModules(await listedFiles()), ['isexe']);
+		assert.deepStrictEqual(packagedModules(packaged.map(f => f.path.replace(/^extension\//, ''))), ['isexe']);
+	});
+
+	it('should prefer --packagedDependencies over vsce.dependencyEntryPoints', async () => {
+		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
+		assert.deepStrictEqual(packagedModules(await listedFiles({ dependencyEntryPoints: ['which'] })), ['isexe', 'which']);
+	});
+
+	it('should not pass other vsce options from package.json on to listing the files', async () => {
+		createExtension({
+			scripts: { 'vscode:prepublish': `node -e "require('fs').writeFileSync('prepublish-ran', '')"` },
+			vsce: { prepublish: true, dependencies: false },
+		});
+		await listedFiles();
+		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), false);
+	});
+
+	it('should map the --packagedDependencies flag to the package option', () => {
+		createExtension({ vsce: { dependencyEntryPoints: ['isexe'] } }, 'packagedDependencies');
+		const main = path.join(__dirname, '..', 'main');
+		const result = spawnSync(process.execPath, ['-r', require.resolve('ts-node/register'), '-e', `require(${JSON.stringify(main)})(['node', 'vsce', ...process.argv.slice(1)])`, 'ls', '--packagedDependencies', 'which'], {
+			cwd,
+			encoding: 'utf8',
+			env: { ...process.env, TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json'), TS_NODE_TRANSPILE_ONLY: 'true' },
+		});
+
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.deepStrictEqual(packagedModules(result.stdout.split('\n')), ['isexe', 'which']);
 	});
 });
