@@ -3,6 +3,7 @@ import {
 	collect,
 	toContentTypes,
 	ReadmeProcessor,
+	ChangelogProcessor,
 	read,
 	processFiles,
 	createDefaultProcessors,
@@ -26,6 +27,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as assert from 'assert';
 import { tmpdir } from 'os';
+import { stripVTControlCharacters } from 'util';
 import { spawnSync } from 'child_process';
 import { XMLManifest, parseXmlManifest, parseContentTypes } from '../xml';
 import { flatten, log } from '../util';
@@ -95,7 +97,7 @@ function createManifest(extra: Partial<ManifestPackage> = {}): ManifestPackage {
 }
 
 const PROCESS_ERROR_MESSAGE = 'PROCESS ERROR';
-async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<void> {
+async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<string[]> {
 	const originalLogWarn = log.warn;
 	const originalProcessExit = process.exit;
 	const warns: string[] = [];
@@ -133,6 +135,8 @@ async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, ma
 	if (messages.length) {
 		throw new Error(messages.join('\n'));
 	}
+
+	return warns.map(message => stripVTControlCharacters(message));
 }
 
 async function rejectionExpected(fn: () => Promise<any>, errorMessage: string, expectedError?: RegExp): Promise<void> {
@@ -241,6 +245,30 @@ describe('collect', function () {
 			'extension/package.json',
 			'extension/readme.md',
 		]);
+	});
+
+	it('does not assume an extension with many JavaScript files is unbundled', async () => {
+		const cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-js-count-'));
+		try {
+			const manifest = createManifest({ main: './dist/extension.cjs', files: ['dist'] });
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(manifest));
+			fs.mkdirSync(path.join(cwd, 'dist', 'runtime'), { recursive: true });
+			fs.writeFileSync(path.join(cwd, 'dist', 'extension.cjs'), 'exports.activate = () => {};');
+			for (let i = 0; i < 101; i++) {
+				fs.writeFileSync(path.join(cwd, 'dist', 'runtime', `${i}.js`), `globalThis.value = ${i};`);
+			}
+
+			const files = await collect(manifest, { cwd, dependencies: false });
+			const hundredJsFiles = files.filter(f => f.path !== 'extension/dist/runtime/100.js');
+			await testPrintAndValidatePackagedFiles(hundredJsFiles, cwd, manifest, {}, false, false);
+			const [warning] = await testPrintAndValidatePackagedFiles(files, cwd, manifest, {}, false, true);
+
+			assert.match(warning, new RegExp(`consists of ${files.length} files, out of which 101 are JavaScript files`));
+			assert.match(warning, /if your extension is not bundled yet, consider bundling it/);
+			assert.doesNotMatch(warning, /you should bundle your extension/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it('manifest.files unused-files-patterns check 1', async () => {
@@ -3262,6 +3290,166 @@ describe('MarkdownProcessor', () => {
 
 		await throws(() => processor.onFile(readme));
 	});
+
+	describe('repository.directory', () => {
+		const contents = '![demo](media/demo.gif) <img src="./media/hover.gif"> [guide](docs/guide.md) #12';
+
+		async function processMarkdown(
+			repository: ManifestPackage['repository'],
+			options: IPackageOptions = {},
+			markdown = contents,
+			processor: typeof ReadmeProcessor | typeof ChangelogProcessor = ReadmeProcessor
+		): Promise<string> {
+			const manifest = { name: 'test', publisher: 'mocha', version: '0.0.1', engines: Object.create(null), repository };
+			const filePath = processor === ChangelogProcessor ? 'extension/changelog.md' : 'extension/readme.md';
+			const file = await new processor(manifest, options).onFile({ path: filePath, contents: markdown });
+			return read(file);
+		}
+
+		it('should prefix inferred GitHub image and link URLs with the directory', async () => {
+			const actual = await processMarkdown(
+				{ type: 'git', url: 'https://github.com/owner/mono.git', directory: 'clients/vscode' },
+				{ githubBranch: 'main' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://github.com/owner/mono/raw/main/clients/vscode/media/demo.gif) ' +
+				'<img src="https://github.com/owner/mono/raw/main/clients/vscode/media/hover.gif"> ' +
+				'[guide](https://github.com/owner/mono/blob/main/clients/vscode/docs/guide.md) ' +
+				'[#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should prefix inferred GitLab URLs with the directory', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://gitlab.com/group/sub/mono', directory: 'packages/ext' },
+				{ gitlabBranch: 'dev' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://gitlab.com/group/sub/mono/-/raw/dev/packages/ext/media/demo.gif) ' +
+				'<img src="https://gitlab.com/group/sub/mono/-/raw/dev/packages/ext/media/hover.gif"> ' +
+				'[guide](https://gitlab.com/group/sub/mono/-/blob/dev/packages/ext/docs/guide.md) ' +
+				'[#12](https://gitlab.com/group/sub/mono/-/issues/12)'
+			);
+		});
+
+		it('should prefix inferred URLs in the changelog', async () => {
+			const actual = await processMarkdown(
+				{ url: 'github:owner/mono', directory: 'clients/vscode' },
+				{},
+				'![demo](media/demo.gif) [guide](./docs/guide.md)',
+				ChangelogProcessor
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://github.com/owner/mono/raw/HEAD/clients/vscode/media/demo.gif) ' +
+				'[guide](https://github.com/owner/mono/blob/HEAD/clients/vscode/docs/guide.md)'
+			);
+		});
+
+		const directories: [string, string | undefined][] = [
+			['./packages/ext/', 'packages/ext'],
+			['/packages/ext', 'packages/ext'],
+			['packages\\ext', 'packages/ext'],
+			['packages//ext', 'packages/ext'],
+			['other/../packages/ext', 'packages/ext'],
+			['packages/@scope/my ext', 'packages/%40scope/my%20ext'],
+			["c# (new)/it's?/a$b", 'c%23%20%28new%29/it%27s%3F/a%24b'],
+			['', undefined],
+			['.', undefined],
+			['./', undefined],
+			['/', undefined],
+			['..', undefined],
+			['../other', undefined],
+			['packages/../../other', undefined],
+			['/packages/../../other', undefined],
+			['\ud800', undefined],
+		];
+
+		for (const [directory, expected] of directories) {
+			it(`should use ${JSON.stringify(directory)} as ${expected ? JSON.stringify(expected) : 'the repository root'}`, async () => {
+				const actual = await processMarkdown({ url: 'https://github.com/owner/mono', directory }, {}, '![demo](media/demo.gif)');
+				const base = expected ? `https://github.com/owner/mono/raw/HEAD/${expected}` : 'https://github.com/owner/mono/raw/HEAD';
+
+				assert.strictEqual(actual, `![demo](${base}/media/demo.gif)`);
+			});
+		}
+
+		it('should ignore a directory that is not a string', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 42 } as unknown as ManifestPackage['repository'];
+			const actual = await processMarkdown(repository, {}, '![demo](media/demo.gif)');
+
+			assert.strictEqual(actual, '![demo](https://github.com/owner/mono/raw/HEAD/media/demo.gif)');
+		});
+
+		it('should resolve links that leave the directory within the repository', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{},
+				'[docs](../../docs/setup.md) ![logo](../shared/logo.png)'
+			);
+
+			assert.strictEqual(
+				actual,
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md) ' +
+				'![logo](https://github.com/owner/mono/raw/HEAD/clients/shared/logo.png)'
+			);
+		});
+
+		it('should resolve links starting with / against the repository root', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{},
+				'![logo](/media/logo.png) <img src="/media/logo.png"> [docs](/docs/setup.md)'
+			);
+
+			assert.strictEqual(
+				actual,
+				'![logo](https://github.com/owner/mono/raw/HEAD/media/logo.png) ' +
+				'<img src="https://github.com/owner/mono/raw/HEAD/media/logo.png"> ' +
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md)'
+			);
+		});
+
+		it('should not apply the directory to explicit base URLs', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{ baseContentUrl: 'https://example.com/c', baseImagesUrl: 'https://example.com/i' }
+			);
+
+			assert.strictEqual(
+				actual,
+				'![demo](https://example.com/i/media/demo.gif) <img src="https://example.com/i/media/hover.gif"> ' +
+				'[guide](https://example.com/c/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should still apply the directory to links when only baseImagesUrl is given', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
+			const imagesOnly = await processMarkdown(repository, { baseImagesUrl: 'https://example.com/i' });
+
+			assert.strictEqual(
+				imagesOnly,
+				'![demo](https://example.com/i/media/demo.gif) <img src="https://example.com/i/media/hover.gif"> ' +
+				'[guide](https://github.com/owner/mono/blob/HEAD/clients/vscode/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+
+		it('should keep using baseContentUrl for images when only baseContentUrl is given', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
+			const contentOnly = await processMarkdown(repository, { baseContentUrl: 'https://example.com/c' });
+
+			assert.strictEqual(
+				contentOnly,
+				'![demo](https://example.com/c/media/demo.gif) <img src="https://example.com/c/media/hover.gif"> ' +
+				'[guide](https://example.com/c/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
+			);
+		});
+	});
 });
 
 describe('LicenseProcessor', () => {
@@ -3567,5 +3755,104 @@ describe('vsce-sign', function () {
 			assert.notStrictEqual(logged[0], 'Signature verification result: Success');
 			assert.strictEqual(process.exitCode, 1);
 		});
+	});
+});
+
+describe('@vscode/vsce-sign loading', function () {
+	this.timeout(60_000);
+
+	let testDir: string;
+	let vsixPath: string;
+	let signedVsixPath: string;
+
+	beforeEach(() => {
+		testDir = fs.mkdtempSync(path.join(fixture(''), 'vsce-test-'));
+		fs.cpSync(fixture('manifestFiles'), testDir, { recursive: true });
+		vsixPath = path.join(testDir, 'test.vsix');
+		signedVsixPath = path.join(testDir, 'signed.vsix');
+	});
+
+	afterEach(() => fs.rmSync(testDir, { recursive: true, force: true }));
+
+	// Runs the public API in a fresh Node process where '@vscode/vsce-sign' resolves to `redirect`: packages
+	// without signing, then tries each way to sign. Returns each attempt's error message, or 'ok', and the
+	// result of publishing with a prebuilt signature archive, which must not need '@vscode/vsce-sign'.
+	function runWithVsceSign(redirect: string): { attempts: Record<string, string>; prebuiltSignature: string } {
+		const script = `
+			const fs = require('fs');
+			const Module = require('module');
+			const resolve = Module._resolveFilename;
+			Module._resolveFilename = function (request, ...args) {
+				return resolve.call(this, request === '@vscode/vsce-sign' ? ${JSON.stringify(redirect)} : request, ...args);
+			};
+			const api = require(${JSON.stringify(path.join(__dirname, '..', 'api'))});
+			const sign = require(${JSON.stringify(path.join(__dirname, '..', 'package'))});
+			const cwd = ${JSON.stringify(testDir)};
+			const vsix = ${JSON.stringify(vsixPath)};
+			const signedVsix = ${JSON.stringify(signedVsixPath)};
+			const bump = { cwd, version: '1.0.1', gitTagVersion: false };
+			(async () => {
+				await api.createVSIX({ cwd, packagePath: vsix, allowMissingRepository: true });
+
+				const attempts = {};
+				const attempt = async (name, call) => { attempts[name] = await call().then(() => 'ok', err => err.message); };
+				await attempt('generateManifest', () => sign.generateManifest(vsix));
+				await attempt('createSignatureArchive', () => sign.createSignatureArchive(vsix, vsix));
+				await attempt('verifySignature', () => sign.verifySignature(vsix, vsix, vsix));
+				await attempt('signPackage', () => sign.signPackage(vsix, vsix));
+				await attempt('createVSIX with signTool', () => api.createVSIX({ ...bump, signTool: vsix, packagePath: signedVsix }));
+				await attempt('publish with signTool', () => api.publish({ ...bump, signTool: vsix, pat: 'fake-pat' }));
+				// Without an early check, the first package would be uploaded (and fail to reach the Marketplace) before the second is signed.
+				await attempt('publishVSIX with a package left to sign', () => api.publishVSIX([vsix, vsix], { sigzipPath: [vsix], signTool: vsix, pat: 'fake-pat' }));
+
+				const manifestFile = cwd + '/package.json';
+				fs.writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifestFile, 'utf-8')), vsce: { signTool: vsix } }));
+				await attempt('createVSIX with vsce.signTool', () => api.createVSIX({ ...bump, packagePath: signedVsix }));
+				await attempt('publish with vsce.signTool', () => api.publish({ ...bump, pat: 'fake-pat' }));
+
+				// --sigzipPath takes precedence over --sign-tool, so this doesn't sign and only fails to reach the Marketplace.
+				const prebuiltSignature = await api.publishVSIX(vsix, { sigzipPath: [vsix], signTool: vsix, pat: 'fake-pat' }).then(() => 'ok', err => err.message);
+				console.log('RESULTS' + JSON.stringify({ attempts, prebuiltSignature }));
+			})().catch(err => { console.error(err); process.exit(1); });
+		`;
+
+		const result = spawnSync(process.execPath, ['-r', 'ts-node/register', '-e', script], {
+			cwd: testDir,
+			encoding: 'utf-8',
+			env: {
+				...process.env,
+				TS_NODE_TRANSPILE_ONLY: 'true',
+				TS_NODE_PROJECT: path.join(__dirname, '..', '..', 'tsconfig.json'),
+				// Nothing listens here, so publishing can never reach a real Marketplace.
+				VSCE_MARKETPLACE_URL: 'http://127.0.0.1:9',
+			},
+		});
+
+		assert.strictEqual(result.status, 0, result.stderr);
+		assert.ok(fs.existsSync(vsixPath), 'the unsigned package should be created');
+		assert.ok(!fs.existsSync(signedVsixPath), 'nothing should be packaged when signing cannot work');
+		assert.strictEqual(JSON.parse(fs.readFileSync(path.join(testDir, 'package.json'), 'utf-8')).version, '1.0.0', 'the version should not be bumped when signing cannot work');
+		return JSON.parse(result.stdout.split('RESULTS')[1]);
+	}
+
+	it('should package without it, and fail only when signing, with a clear error', () => {
+		const { attempts, prebuiltSignature } = runWithVsceSign('@vscode/vsce-sign-not-installed');
+
+		for (const [name, message] of Object.entries(attempts)) {
+			assert.match(message, /^Signing requires the optional dependency '@vscode\/vsce-sign', which is not installed\./, name);
+		}
+		assert.doesNotMatch(prebuiltSignature, /vsce-sign/);
+	});
+
+	it('should report the error of an installed @vscode/vsce-sign that fails to load', () => {
+		const broken = path.join(testDir, 'broken-vsce-sign.js');
+		fs.writeFileSync(broken, `require('./missing-internal-module');`);
+
+		const { attempts, prebuiltSignature } = runWithVsceSign(broken);
+
+		for (const [name, message] of Object.entries(attempts)) {
+			assert.match(message, /^Cannot find module '\.\/missing-internal-module'/, name);
+		}
+		assert.doesNotMatch(prebuiltSignature, /missing-internal-module/);
 	});
 });

@@ -17,6 +17,21 @@ Read the [**Documentation**](https://code.visualstudio.com/api/working-with-exte
 
 In order to save credentials safely, this project uses [`@napi-rs/keyring`](https://www.npmjs.com/package/@napi-rs/keyring), which uses the system Secret Service and falls back to the Linux kernel keyring. Setting the `VSCE_STORE=file` environment variable will revert back to the file credential store. Using the `VSCE_PAT` environment variable will also avoid using the system credential store.
 
+### Signing
+
+Signing (`--sign-tool`, `generate-manifest`, `verify-signature`, and `publish` with `--manifestPath` and `--signaturePath`) uses [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), an optional dependency that npm installs by default. If it can't be installed, for example because it doesn't support your platform, the rest of `vsce` still works and only signing fails. Publishing with a signature archive made elsewhere (`--sigzipPath`) doesn't need it.
+
+`@vscode/vsce-sign` puts its platform binary in place with a `postinstall` script. Package managers that block dependency install scripts skip it: npm 12 by default, pnpm 10 and later, and any install with `--ignore-scripts`. The signing commands then stop with an error that says so. To sign, allow the script for `@vscode/vsce-sign`:
+
+| How you installed `vsce` | What to run |
+| --- | --- |
+| npm, in a project | `npm approve-scripts @vscode/vsce-sign`, then `npm rebuild @vscode/vsce-sign` (npm 12 also accepts `npm install-scripts approve`) |
+| npm, globally | `npm install -g @vscode/vsce --allow-scripts=@vscode/vsce-sign` |
+| npx | `npx --allow-scripts=@vscode/vsce-sign @vscode/vsce <command>` |
+| pnpm | `pnpm approve-builds` (with `-g` for global installs), then select `@vscode/vsce-sign` |
+
+If your npm configuration sets `ignore-scripts=true`, also pass `--ignore-scripts=false` to `npm rebuild`.
+
 ### Upgrading saved PATs
 
 When a command needs a saved Personal Access Token and the publisher has none in the current native credential store, `vsce` checks for that publisher's old `keytar` credential. If one is found in an interactive terminal, it offers:
@@ -36,21 +51,6 @@ Existing PATs in the new store take precedence; migration does not run while lis
 Credential writes are serialized across `vsce` processes, and the destination is checked again after confirmation to avoid overwriting a newer PAT. The non-secret lock lives under `~/.vsce-keytar-migration`; no PATs or consent decisions are stored there. A command waits up to 30 seconds for the lock; a lock abandoned by a crashed process can be recovered after two minutes.
 
 If legacy lookup or copying fails, `vsce` displays a warning and continues to the normal PAT prompt. Install the required helper/unlock the keyring and retry, or enter a PAT to save it normally. Migration helpers time out after 30 seconds. Using `VSCE_STORE=file`, `VSCE_PAT`, or `--pat` does not trigger this native-store migration; the existing plaintext-file migration is unchanged.
-
-### Signing and install scripts
-
-The signing commands (`--sign-tool`, `generate-manifest` and `verify-signature`, and `publish` with `--manifestPath`/`--signaturePath`) use [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), whose `postinstall` script puts its platform binary in place. Packaging, and publishing without signing or with a ready-made `--sigzipPath`, don't need it.
-
-Package managers that block dependency install scripts skip that script: npm 12 by default, pnpm 10 and later, and any install with `--ignore-scripts`. The signing commands then stop with an error that says so. To sign, allow the script for `@vscode/vsce-sign`:
-
-| How you installed `vsce` | What to run |
-| --- | --- |
-| npm, in a project | `npm approve-scripts @vscode/vsce-sign`, then `npm rebuild @vscode/vsce-sign` (npm 12 also accepts `npm install-scripts approve`) |
-| npm, globally | `npm install -g @vscode/vsce --allow-scripts=@vscode/vsce-sign` |
-| npx | `npx --allow-scripts=@vscode/vsce-sign @vscode/vsce <command>` |
-| pnpm | `pnpm approve-builds` (with `-g` for global installs), then select `@vscode/vsce-sign` |
-
-If your npm configuration sets `ignore-scripts=true`, also pass `--ignore-scripts=false` to `npm rebuild`.
 
 ## Usage
 
