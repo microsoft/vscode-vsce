@@ -156,6 +156,13 @@ async function requestPAT(publisherName: string): Promise<string> {
 	console.log(`${getMarketplaceUrl()}/manage/publishers/`);
 
 	const pat = await read(`Personal Access Token for publisher '${publisherName}':`, { silent: true, replace: '*' });
+
+	if (!pat) {
+		throw new Error(
+			`Missing Personal Access Token for publisher '${publisherName}'. Run 'vsce login ${publisherName}' in an interactive terminal to save one, or pass it with --pat where the command supports it (publish and verify-pat also read the VSCE_PAT environment variable).\nMore info: https://aka.ms/vscodepat`
+		);
+	}
+
 	await verifyPat({ publisherName, pat });
 	return pat;
 }

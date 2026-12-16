@@ -253,10 +253,13 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
 			}
 
 			if (sigzipPath) {
-				await _publishSignedPackage(api, packagePath, sigzipPath, manifest);
+				ensurePublished(await _publishSignedPackage(api, packagePath, sigzipPath, manifest), description);
 			} else {
 				try {
-					await api.updateExtension(undefined, fs.createReadStream(packagePath), manifest.publisher, manifest.name);
+					ensurePublished(
+						await api.updateExtension(undefined, fs.createReadStream(packagePath), manifest.publisher, manifest.name),
+						description
+					);
 				} catch (err: any) {
 					if (err.statusCode === 409) {
 						if (options.skipDuplicate) {
@@ -272,9 +275,9 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
 			}
 		} else {
 			if (sigzipPath) {
-				await _publishSignedPackage(api, packagePath, sigzipPath, manifest);
+				ensurePublished(await _publishSignedPackage(api, packagePath, sigzipPath, manifest), description);
 			} else {
-				await api.createExtension(undefined, fs.createReadStream(packagePath));
+				ensurePublished(await api.createExtension(undefined, fs.createReadStream(packagePath)), description);
 			}
 		}
 	} catch (err: any) {
@@ -292,6 +295,21 @@ async function _publish(packagePath: string, sigzipPath: string | undefined, man
 	log.info(`Extension URL (might take a few minutes): ${getPublishedUrl(name)}`);
 	log.info(`Hub URL: ${getHubUrl(manifest.publisher, manifest.name)}`);
 	log.done(`Published ${description}.`);
+}
+
+/**
+ * The Marketplace answers a successful upload with the published extension. The REST client used by
+ * the gallery API resolves a 404 response to a null result instead of rejecting, so without this check
+ * an upload the Marketplace rejected would be reported as published.
+ */
+function ensurePublished<T>(result: T | null | undefined, description: string): T {
+	if (result === null || result === undefined) {
+		throw new Error(
+			`Failed to publish ${description}: the Marketplace did not return the published extension, so the upload was most likely rejected (for example because the publisher or extension was not found).`
+		);
+	}
+
+	return result;
 }
 
 async function _publishSignedPackage(api: GalleryApi, packagePath: string, sigzipPath: string, manifest: ManifestPublish) {
