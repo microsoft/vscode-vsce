@@ -20,57 +20,74 @@ export interface PnpmDependency {
 }
 
 interface PnpmPackage {
-	readonly localPath: string;
-	readonly dependencies: Map<string, string>;
-}
-
-interface PlacedPackage {
 	readonly id: string;
-	readonly location: string;
-	readonly parent: PlacedPackage | undefined;
-	readonly depth: number;
-	readonly children: Map<string, PlacedPackage>;
+	readonly localPath: string;
+	readonly dependencies: Map<string, PnpmPackage>;
 }
 
-interface ResolvedDependency {
-	readonly from: PlacedPackage;
-	readonly target: PlacedPackage;
+// Merge all occurrences before selecting entry points: the full subtree of a deduped
+// dependency may be in a branch that the extension doesn't package.
+function readGraph(root: PnpmDependency, isInstalled: (dependency: PnpmDependency) => boolean): PnpmPackage {
+	const packages = new Map<string, PnpmPackage>();
+	const seen = new Set<PnpmDependency>();
+	function visit(name: string, node: PnpmDependency): PnpmPackage {
+		const id = node.version && !/^(link|file):/.test(node.version) ? `${node.from ?? name}@${node.version}` : node.path;
+		let pkg = packages.get(id);
+		if (!pkg) {
+			pkg = { id, localPath: node.path, dependencies: new Map() };
+			packages.set(id, pkg);
+		}
+		if (seen.has(node)) {
+			return pkg;
+		}
+		seen.add(node);
+		const children = { ...node.dependencies, ...node.optionalDependencies };
+		// pnpm 11 and 12 can report copies of the same version in different orders.
+		for (const key of Object.keys(children).sort()) {
+			const child = children[key];
+			if (child.path === root.path || !isInstalled(child)) {
+				continue;
+			}
+			const dependency = visit(key, child);
+			if (!pkg.dependencies.has(key)) {
+				pkg.dependencies.set(key, dependency);
+			}
+		}
+		return pkg;
+	}
+	return visit('', root);
 }
 
-const rootPackageId = '\0root';
-
-function getPnpmPackageId(name: string, dependency: PnpmDependency): string {
-	const version = dependency.version ?? '';
-	// Local packages (workspace members, `file:` and `link:` dependencies) are identified by folder.
-	return !version || /^(link|file):/.test(version) ? dependency.path : `${dependency.from ?? name}@${version}`;
-}
-
-function compareNames(a: string, b: string): number {
-	return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function isAncestorOrSelf(ancestor: PlacedPackage, node: PlacedPackage): boolean {
-	for (let current: PlacedPackage | undefined = node; current; current = current.parent) {
-		if (current === ancestor) {
-			return true;
+// Direct dependencies win. For transitive conflicts prefer the version with the most
+// dependents, leaving ties to breadth-first placement.
+function preferredVersions(root: PnpmPackage): Map<string, PnpmPackage> {
+	const preferred = new Map(root.dependencies);
+	const counts = new Map<string, Map<PnpmPackage, number>>();
+	const reachable = new Set(root.dependencies.values());
+	for (const pkg of reachable) {
+		for (const [name, dependency] of pkg.dependencies) {
+			reachable.add(dependency);
+			const versions = counts.get(name) ?? new Map<PnpmPackage, number>();
+			versions.set(dependency, (versions.get(dependency) ?? 0) + 1);
+			counts.set(name, versions);
 		}
 	}
-	return false;
+	for (const [name, versions] of counts) {
+		const [first, second] = [...versions].sort((a, b) => b[1] - a[1]);
+		if (!preferred.has(name) && second && first[1] > second[1]) {
+			preferred.set(name, first[0]);
+		}
+	}
+	return preferred;
 }
 
-/**
- * Maps the output of `pnpm list --prod --json --depth Infinity --filter .` to the folders of an
- * npm-like `node_modules` tree inside the package. `localPath` is where a package is on disk
- * (pnpm's store, a hoisted `node_modules` folder, or a workspace member) and `path` is where it
- * goes in the package.
- *
- * Like npm, each package is placed in the highest `node_modules` folder where Node.js resolves
- * it for every package that depends on it, and is only nested when another version of it is
- * already in the way. When there are several versions of a package, the top-level folder goes to
- * the one the extension depends on, or else to the one most packages depend on. Packages are
- * identified by name and version, so dependency cycles and packages that pnpm lists more than
- * once are placed once per folder.
- */
+interface Placement {
+	readonly pkg: PnpmPackage;
+	readonly path: string;
+	readonly parent?: Placement;
+	readonly resolved: Map<string, PnpmPackage>;
+}
+
 export function getPnpmDependencyPaths(
 	roots: PnpmDependency[],
 	packagedDependencies?: string[],
@@ -81,155 +98,54 @@ export function getPnpmDependencyPaths(
 		throw new Error(`Expected pnpm to return one project, received ${roots.length}.`);
 	}
 
-	const root = roots[0];
-
-	// Merge every occurrence of a package, so deduped and cycle-closing entries get their dependencies.
-	const packages = new Map<string, PnpmPackage>();
-	const visitedNodes = new Set<PnpmDependency>();
-	const getId = (name: string, dependency: PnpmDependency) =>
-		dependency.path === root.path ? rootPackageId : getPnpmPackageId(name, dependency);
-	// Sorted, because pnpm 11 doesn't sort dependencies and a package can be in several folders.
-	const collect = (dependency: PnpmDependency, pnpmPackage: PnpmPackage) => {
-		if (visitedNodes.has(dependency)) {
-			return;
-		}
-		visitedNodes.add(dependency);
-		const children = Object.entries({ ...dependency.dependencies, ...dependency.optionalDependencies }).sort(([a], [b]) => compareNames(a, b));
-		for (const [childName, child] of children) {
-			// pnpm also lists optional dependencies it didn't install, such as binaries for other platforms.
-			if (!isInstalled(child)) {
-				continue;
-			}
-			const childId = getId(childName, child);
-			if (!pnpmPackage.dependencies.has(childName)) {
-				pnpmPackage.dependencies.set(childName, childId);
-			}
-			if (childId === rootPackageId) {
-				continue;
-			}
-			let childPackage = packages.get(childId);
-			if (!childPackage) {
-				childPackage = { localPath: child.path, dependencies: new Map() };
-				packages.set(childId, childPackage);
-			}
-			collect(child, childPackage);
-		}
-	};
-	const rootPackage: PnpmPackage = { localPath: root.path, dependencies: new Map() };
-	collect(root, rootPackage);
-
-	let rootDependencies = rootPackage.dependencies;
+	const root = readGraph(roots[0], isInstalled);
 	if (packagedDependencies) {
-		rootDependencies = new Map();
-		for (const name of packagedDependencies) {
-			const id = rootPackage.dependencies.get(name);
-			if (!id) {
+		const selected = new Set(packagedDependencies);
+		for (const name of selected) {
+			if (!root.dependencies.has(name)) {
 				throw new Error(`Could not find dependency: ${name}`);
 			}
-			rootDependencies.set(name, id);
+		}
+		for (const name of root.dependencies.keys()) {
+			if (!selected.has(name)) {
+				root.dependencies.delete(name);
+			}
 		}
 	}
 
-	// The top-level folder of a name is kept for the version the extension depends on, or else for
-	// the version most packages depend on (if there is one), which saves copies of the others.
-	const topLevel = new Map<string, string>();
-	const dependents = new Map<string, Map<string, number>>();
-	const visited = new Set<string>();
-	const stack = [...rootDependencies.values()];
-	while (stack.length > 0) {
-		const id = stack.pop()!;
-		if (id === rootPackageId || visited.has(id)) {
-			continue;
-		}
-		visited.add(id);
-		for (const [name, dependencyId] of packages.get(id)!.dependencies) {
-			if (!dependents.has(name)) {
-				dependents.set(name, new Map());
-			}
-			const counts = dependents.get(name)!;
-			counts.set(dependencyId, (counts.get(dependencyId) ?? 0) + 1);
-			stack.push(dependencyId);
-		}
-	}
-	for (const [name, counts] of dependents) {
-		const [first, second] = [...counts].sort((a, b) => b[1] - a[1]);
-		if (second && first[1] > second[1]) {
-			topLevel.set(name, first[0]);
-		}
-	}
-	for (const [name, id] of rootDependencies) {
-		topLevel.set(name, id);
-	}
-
-	// Place packages breadth-first, as npm does.
-	const result: DependencyPath[] = [{ localPath: root.path, path: '' }];
-	const rootNode: PlacedPackage = { id: rootPackageId, location: '', parent: undefined, depth: 0, children: new Map() };
-	const resolved = new Map<string, ResolvedDependency[]>();
-	const queue: [PlacedPackage, Map<string, string>][] = [[rootNode, rootDependencies]];
-
-	const canPlace = (name: string, id: string, level: PlacedPackage) =>
-		// Placing the package here must not hide another version from a package that already uses it.
-		(resolved.get(name) ?? []).every(
-			({ from, target }) => target.id === id || target.parent!.depth >= level.depth || !isAncestorOrSelf(level, from)
-		);
-
-	for (let index = 0; index < queue.length; index++) {
-		const [node, dependencies] = queue[index];
-
-		for (const name of [...dependencies.keys()].sort(compareNames)) {
-			const id = dependencies.get(name)!;
-			if (id === rootPackageId) {
-				continue;
+	const preferred = preferredVersions(root);
+	const queue: Placement[] = [{ pkg: root, path: '', resolved: new Map() }];
+	for (const node of queue) {
+		for (const [name, pkg] of node.pkg.dependencies) {
+			const free: Placement[] = [];
+			let level: Placement | undefined = node;
+			while (level && !level.resolved.has(name)) {
+				if (!level.parent && preferred.has(name) && preferred.get(name) !== pkg) {
+					break;
+				}
+				free.push(level);
+				level = level.parent;
 			}
 
-			// Resolve `name` from this folder the way Node.js does.
-			let found: PlacedPackage | undefined;
-			for (let level: PlacedPackage | undefined = node; level && !found; level = level.parent) {
-				found = level.children.get(name);
+			if (level?.resolved.get(name) !== pkg) {
+				const parent = free.at(-1);
+				let ancestor = parent;
+				while (ancestor && ancestor.pkg !== pkg) {
+					ancestor = ancestor.parent;
+				}
+				if (!parent || ancestor) {
+					warn(`Could not place ${name} (${pkg.id}) in node_modules for ${node.path || 'the extension'}.`);
+					continue;
+				}
+				queue.push({ pkg, path: path.posix.join(parent.path, 'node_modules', name), parent, resolved: new Map() });
 			}
-
-			if (found?.id === id) {
-				resolved.get(name)!.push({ from: node, target: found });
-				continue;
+			// Reserve every intervening folder, or a later placement could shadow this resolution.
+			for (const folder of free) {
+				folder.resolved.set(name, pkg);
 			}
-
-			// Candidate folders, from the highest one below the conflicting version down to this one.
-			const levels: PlacedPackage[] = [];
-			for (let level: PlacedPackage | undefined = node; level && level !== found?.parent; level = level.parent) {
-				levels.unshift(level);
-			}
-
-			const level = levels.find(
-				level => (level !== rootNode || (topLevel.get(name) ?? id) === id) && canPlace(name, id, level)
-			);
-			let ancestor: PlacedPackage | undefined = level;
-			while (ancestor && ancestor.id !== id) {
-				ancestor = ancestor.parent;
-			}
-			if (!level || ancestor) {
-				// Only possible in cycles where versions alternate; nesting further would never end.
-				warn(`Could not place ${name} (${id}) in node_modules for ${node.location || 'the extension'}.`);
-				continue;
-			}
-
-			const placed: PlacedPackage = {
-				id,
-				location: path.posix.join(level.location, 'node_modules', name),
-				parent: level,
-				depth: level.depth + 1,
-				children: new Map(),
-			};
-			level.children.set(name, placed);
-			if (!resolved.has(name)) {
-				resolved.set(name, []);
-			}
-			resolved.get(name)!.push({ from: node, target: placed });
-			result.push({ localPath: packages.get(id)!.localPath, path: placed.location });
-			queue.push([placed, packages.get(id)!.dependencies]);
 		}
 	}
-
-	return result;
+	return queue.map(({ pkg, path }) => ({ localPath: pkg.localPath, path }));
 }
 
 /**
