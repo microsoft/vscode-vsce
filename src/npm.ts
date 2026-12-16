@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import * as cp from 'child_process';
+import { promisify } from 'util';
 import { CancellationToken, log, nonnull } from './util';
 import { parsePackageSpec } from './packageSpec';
 
@@ -62,12 +63,154 @@ async function checkNPM(cancellationToken?: CancellationToken): Promise<void> {
 	}
 }
 
-function getNpmDependencies(cwd: string): Promise<string[]> {
-	return checkNPM()
-		.then(() =>
-			exec('npm list --production --parseable --depth=99999 --loglevel=error', { cwd, maxBuffer: 5000 * 1024 })
-		)
-		.then(({ stdout }) => stdout.split(/[\r\n]/).filter(dir => path.isAbsolute(dir)));
+/** A package in the output of `npm list --json --long`. */
+interface NpmListNode {
+	readonly path?: string;
+	/** The `dependencies` and `optionalDependencies` of its `package.json`. */
+	readonly _dependencies?: Record<string, string>;
+	readonly devDependencies?: Record<string, string>;
+	readonly peerDependencies?: Record<string, string>;
+	/** The installed dependencies, listed only where `npm list` first reaches the package. */
+	readonly dependencies?: Record<string, NpmListNode>;
+}
+
+/** A folder whose packages are packaged under `packagedPath`. */
+interface PackagedFolder {
+	readonly realPath: string;
+	readonly packagedPath: string;
+}
+
+// Unlike `fs.promises.realpath`, this resolves only links, the way npm does
+const realpath = promisify(fs.realpath);
+
+function contains(folder: string, file: string): boolean {
+	const relativePath = path.relative(folder, file);
+	return relativePath === '' || (relativePath.split(path.sep)[0] !== '..' && !path.isAbsolute(relativePath));
+}
+
+function isSamePath(a: string, b: string): boolean {
+	return path.relative(a, b) === '';
+}
+
+function isDevOnlyDependency(node: NpmListNode, name: string): boolean {
+	const has = (dependencies: Record<string, string> | undefined) => !!dependencies && Object.hasOwn(dependencies, name);
+	return has(node.devDependencies) && !has(node._dependencies) && !has(node.peerDependencies);
+}
+
+function getPackagedPath(npmPath: string, folders: PackagedFolder[]): string {
+	const folder = folders
+		.filter(folder => contains(folder.realPath, npmPath))
+		.sort((a, b) => b.realPath.length - a.realPath.length)[0];
+
+	return folder ? path.join(folder.packagedPath, path.relative(folder.realPath, npmPath)) : npmPath;
+}
+
+/** Splits `<folder>/node_modules/<name>` into the folder and the package name, which can be scoped. */
+function splitPackagePath(packagePath: string): { folder: string; name: string } | undefined {
+	const segments = packagePath.split(path.sep);
+	const index = segments.lastIndexOf('node_modules');
+
+	if (index < 0) {
+		return undefined;
+	}
+
+	return { folder: segments.slice(0, index).join(path.sep), name: segments.slice(index + 1).join(path.sep) };
+}
+
+/**
+ * Whether Node.js finds `target` from the package that has `link` in its `node_modules`: `target` is in
+ * the `node_modules` of a parent folder and no nearer `node_modules` folder has a package with that name.
+ */
+async function isFoundFrom(link: string, target: string): Promise<boolean> {
+	const from = splitPackagePath(link);
+	const found = splitPackagePath(target);
+
+	if (!from || !found || from.name !== found.name) {
+		return false;
+	}
+
+	if (isSamePath(from.folder, found.folder) || !contains(found.folder, from.folder)) {
+		return false;
+	}
+
+	for (let folder = path.dirname(from.folder); !isSamePath(folder, found.folder); folder = path.dirname(folder)) {
+		if (path.basename(folder) !== 'node_modules' && (await exists(path.join(folder, 'node_modules', from.name)))) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+/**
+ * `npm list --production` leaves out only the devDependencies of the extension itself. For a linked
+ * package (`npm link`, `file:` folders, workspaces) it also lists its devDependencies, and it lists the
+ * packages installed for it at their real location, which can be outside of the extension. Leave out
+ * those devDependencies and package the linked package's packages under its link in `node_modules`,
+ * where Node.js finds them once the extension is packaged without links.
+ */
+async function getNpmProductionDependencies(cwd: string, tree: NpmListNode): Promise<string[]> {
+	const nodes = new Map<string, NpmListNode>();
+	const index = (node: NpmListNode) => {
+		if (node.path && !nodes.get(node.path)?.dependencies) {
+			nodes.set(node.path, node);
+		}
+		Object.values(node.dependencies ?? {}).forEach(index);
+	};
+	index(tree);
+
+	const result = new Set<string>();
+	const visit = async (npmPath: string, folders: PackagedFolder[]): Promise<void> => {
+		const packagedPath = getPackagedPath(npmPath, folders);
+		const node = nodes.get(npmPath);
+
+		if (result.has(packagedPath) || !node) {
+			return;
+		}
+
+		const isLink = await fs.promises.lstat(npmPath).then(stat => stat.isSymbolicLink(), () => false);
+
+		if (isLink) {
+			const realPath = await realpath(npmPath);
+			const linkedFolder = folders.find(folder => isSamePath(folder.realPath, realPath));
+
+			// A link back to a linked package that contains it: Node.js loads the same package, as it does with links
+			if (linkedFolder && (await isFoundFrom(packagedPath, linkedFolder.packagedPath))) {
+				return;
+			}
+
+			// Links to the extension or one of its parent folders, as in npm workspaces, keep the current folders
+			if (!folders.some(folder => contains(realPath, folder.realPath))) {
+				folders = [...folders, { realPath, packagedPath }];
+			}
+		}
+
+		result.add(packagedPath);
+
+		for (const [name, child] of Object.entries(node.dependencies ?? {})) {
+			// npm lists devDependencies only for linked packages and the extension, whose devDependencies it leaves out
+			if (child.path && !(isLink && isDevOnlyDependency(node, name))) {
+				await visit(child.path, folders);
+			}
+		}
+	};
+
+	if (tree.path) {
+		await visit(tree.path, [{ realPath: await realpath(cwd), packagedPath: cwd }]);
+	}
+
+	return [...result];
+}
+
+async function getNpmDependencies(cwd: string): Promise<string[]> {
+	await checkNPM();
+	// `--long` is needed for the paths and the devDependencies; the output is usually much smaller than this
+	const { stdout } = await exec('npm list --production --json --long --depth=99999 --loglevel=error', {
+		cwd,
+		maxBuffer: 256 * 1024 * 1024,
+	});
+
+	return await getNpmProductionDependencies(cwd, JSON.parse(stdout));
 }
 
 interface YarnTreeNode {
