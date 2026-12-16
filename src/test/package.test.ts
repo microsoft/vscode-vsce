@@ -14,7 +14,11 @@ import {
 	versionBump,
 	VSIX,
 	LicenseProcessor,
-	printAndValidatePackagedFiles, pack
+	printAndValidatePackagedFiles, pack,
+	generateManifest,
+	verifySignature,
+	createSignatureArchive,
+	signPackage,
 } from '../package';
 import { createVSIX } from '../api';
 import { ManifestPackage } from '../manifest';
@@ -3424,5 +3428,144 @@ describe('writeVsix', function () {
 		} finally {
 			await fs.promises.rm(testDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('vsce-sign', function () {
+	this.timeout(60_000);
+
+	const vsceSign = require('@vscode/vsce-sign');
+	const original = { ...vsceSign };
+	const vsceSignDir = path.dirname(path.dirname(require.resolve('@vscode/vsce-sign')));
+	const hasBinary = fs.existsSync(path.join(vsceSignDir, 'bin', process.platform === 'win32' ? 'vsce-sign.exe' : 'vsce-sign'));
+	const missingBinary = /binary is missing, most likely because your package manager blocked its install script[\s\S]*npm approve-scripts @vscode\/vsce-sign && npm rebuild @vscode\/vsce-sign[\s\S]*--allow-scripts=@vscode\/vsce-sign[\s\S]*pnpm approve-builds/;
+	let testDir: string;
+	let originalExitCode: typeof process.exitCode;
+	let logged: string[];
+	let originalLog: typeof console.log;
+
+	beforeEach(() => {
+		testDir = fs.mkdtempSync(path.join(fixture(''), 'vsce-test-'));
+		originalExitCode = process.exitCode;
+		logged = [];
+		originalLog = console.log;
+		console.log = (...args: unknown[]) => void logged.push(args.join(' '));
+	});
+
+	afterEach(async () => {
+		console.log = originalLog;
+		process.exitCode = originalExitCode;
+		Object.assign(vsceSign, original);
+		await fs.promises.rm(testDir, { recursive: true, force: true });
+	});
+
+	// Loads the real vsce-sign code from an installed copy without the binary that its install script would add.
+	function useVsceSignWithoutBinary(): void {
+		const copyDir = path.join(testDir, 'node_modules', '@vscode', 'vsce-sign');
+		fs.cpSync(vsceSignDir, copyDir, { recursive: true, filter: source => path.basename(source) !== 'bin' });
+		Object.assign(vsceSign, require(copyDir));
+	}
+
+	function result(code: string, didExecute: boolean, internalCode?: number) {
+		return new vsceSign.ExtensionSignatureVerificationResult(code, didExecute, internalCode, undefined);
+	}
+
+	async function packFixture(): Promise<string> {
+		const cwd = path.join(testDir, 'extension');
+		fs.mkdirSync(cwd);
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'demo', publisher: 'synthetic', version: '1.0.0', license: 'MIT', repository: 'https://github.com/example/demo', engines: { vscode: '*' } }));
+		fs.writeFileSync(path.join(cwd, 'LICENSE'), 'MIT');
+		const packagePath = path.join(testDir, 'extension.vsix');
+		await pack({ cwd, packagePath });
+		return packagePath;
+	}
+
+	describe('when the install script did not run', () => {
+		beforeEach(useVsceSignWithoutBinary);
+
+		it('explains it when generating a manifest', async () => {
+			await assert.rejects(generateManifest(path.join(testDir, 'extension.vsix')), missingBinary);
+		});
+
+		it('explains it when creating a signature archive', async () => {
+			await assert.rejects(createSignatureArchive(path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+		});
+
+		it('explains it when verifying a signature', async () => {
+			await assert.rejects(verifySignature(path.join(testDir, 'extension.vsix'), path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+		});
+
+		it('explains it when only the verify step is missing the binary, and removes the archive', async () => {
+			const sigzip = path.join(testDir, 'extension.signature.zip');
+			vsceSign.zip = async () => { await fs.promises.writeFile(sigzip, ''); return sigzip; };
+			await assert.rejects(verifySignature(path.join(testDir, 'extension.vsix'), path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+			assert.ok(!fs.existsSync(sigzip));
+			assert.deepStrictEqual(logged, []);
+			assert.strictEqual(process.exitCode, originalExitCode);
+		});
+
+		it('explains it before running the sign tool', async () => {
+			const packagePath = await packFixture();
+			const signTool = path.join(testDir, 'sign-tool');
+			fs.writeFileSync(signTool, '');
+			await assert.rejects(signPackage(packagePath, signTool), missingBinary);
+			assert.deepStrictEqual(fs.readdirSync(testDir).filter(f => f.includes('.signature.')), []);
+		});
+	});
+
+	describe('other failures', () => {
+		it('rejects with the original result when the binary ran and failed', async () => {
+			const failure = result('PackageIsUnreadable', true, 5);
+			vsceSign.generateManifest = async () => { throw failure; };
+			await assert.rejects(generateManifest('extension.vsix'), (err: unknown) => err === failure);
+		});
+
+		it('rejects with the original result when the binary could not run for another reason', async () => {
+			const failure = result('EACCES', false);
+			vsceSign.zip = async () => { throw failure; };
+			await assert.rejects(createSignatureArchive('m', 's'), (err: unknown) => err === failure);
+		});
+
+		it('rejects with the original error when it is not a vsce-sign result', async () => {
+			const failure = Object.assign(new Error('no such file'), { code: 'ENOENT' });
+			vsceSign.generateManifest = async () => { throw failure; };
+			await assert.rejects(generateManifest('extension.vsix'), (err: unknown) => err === failure);
+		});
+
+		it('still reports a failed verification and sets the exit code', async () => {
+			const sigzip = path.join(testDir, 'extension.signature.zip');
+			vsceSign.zip = async () => { await fs.promises.writeFile(sigzip, ''); return sigzip; };
+			vsceSign.verify = async () => result('SignatureIsInvalid', true, 31);
+			await verifySignature('extension.vsix', 'm', 's');
+			assert.deepStrictEqual(logged, ['Signature verification result: SignatureIsInvalid']);
+			assert.strictEqual(process.exitCode, 1);
+			assert.ok(!fs.existsSync(sigzip));
+		});
+	});
+
+	describe('with the real binary', () => {
+		before(function () {
+			if (!hasBinary) {
+				this.skip();
+			}
+		});
+
+		it('generates a manifest, creates a signature archive and verifies it', async () => {
+			const packagePath = await packFixture();
+			const manifestPath = await generateManifest(packagePath);
+			assert.strictEqual(manifestPath, path.join(testDir, 'extension.manifest'));
+			assert.ok(fs.statSync(manifestPath).size > 0);
+
+			const signaturePath = path.join(testDir, 'extension.signature.p7s');
+			fs.writeFileSync(signaturePath, 'synthetic signature');
+			const sigzipPath = await createSignatureArchive(manifestPath, signaturePath, path.join(testDir, 'extension.signature.zip'));
+			assert.ok(fs.statSync(sigzipPath).size > 0);
+
+			logged = [];
+			await verifySignature(packagePath, manifestPath, signaturePath);
+			assert.match(logged[0], /^Signature verification result: /);
+			assert.notStrictEqual(logged[0], 'Signature verification result: Success');
+			assert.strictEqual(process.exitCode, 1);
+		});
 	});
 });

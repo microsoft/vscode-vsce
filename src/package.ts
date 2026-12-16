@@ -2016,6 +2016,32 @@ export async function signPackage(packageFile: string, signTool: string): Promis
 	return createSignatureArchive(manifestFile, signatureFile, signatureZip);
 }
 
+// vsce-sign's install script puts its binary in place, and package managers can block that script.
+// A missing binary surfaces as an ENOENT result that was never executed, either rejected or returned.
+function isVsceSignBinaryMissing(result: unknown): boolean {
+	return result instanceof vsceSign.ExtensionSignatureVerificationResult && !result.didExecute && (result.code as string) === 'ENOENT';
+}
+
+const vsceSignBinaryMissingMessage = `The @vscode/vsce-sign binary is missing, most likely because your package manager blocked its install script. Signing needs it.
+Allow the install script for @vscode/vsce-sign:
+  npm project:       npm approve-scripts @vscode/vsce-sign && npm rebuild @vscode/vsce-sign
+  npm global or npx: add --allow-scripts=@vscode/vsce-sign to your "npm install -g" or "npx" command
+  pnpm:              pnpm approve-builds, then select @vscode/vsce-sign
+See https://github.com/microsoft/vscode-vsce#signing-and-install-scripts`;
+
+async function runVsceSign<T>(task: () => Promise<T>): Promise<T> {
+	let result: T;
+	try {
+		result = await task();
+	} catch (err) {
+		throw isVsceSignBinaryMissing(err) ? new Error(vsceSignBinaryMissingMessage) : err;
+	}
+	if (isVsceSignBinaryMissing(result)) {
+		throw new Error(vsceSignBinaryMissingMessage);
+	}
+	return result;
+}
+
 // Generate the signature manifest file
 export function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
 	if (!outputFile) {
@@ -2023,13 +2049,13 @@ export function generateManifest(packageFile: string, outputFile?: string): Prom
 		const packageName = path.basename(packageFile, '.vsix');
 		outputFile = path.join(packageFolder, `${packageName}.manifest`);
 	}
-	return vsceSign.generateManifest(packageFile, outputFile);
+	return runVsceSign(() => vsceSign.generateManifest(packageFile, outputFile));
 }
 
 export async function verifySignature(packageFile: string, manifestFile: string, signatureFile: string): Promise<void> {
 	const sigzipPath = await createSignatureArchive(manifestFile, signatureFile);
 	try {
-		const result = await vsceSign.verify(packageFile, sigzipPath, true);
+		const result = await runVsceSign(() => vsceSign.verify(packageFile, sigzipPath, true));
 		console.log(`Signature verification result: ${result.code}`);
 		if (result.output) {
 			console.log(result.output)
@@ -2044,7 +2070,7 @@ export async function verifySignature(packageFile: string, manifestFile: string,
 
 // Create a signature zip file containing the manifest and signature file
 export async function createSignatureArchive(manifestFile: string, signatureFile: string, outputFile?: string): Promise<string> {
-	return vsceSign.zip(manifestFile, signatureFile, outputFile)
+	return runVsceSign(() => vsceSign.zip(manifestFile, signatureFile, outputFile));
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {
