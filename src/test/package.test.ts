@@ -15,7 +15,11 @@ import {
 	versionBump,
 	VSIX,
 	LicenseProcessor,
-	printAndValidatePackagedFiles, pack, ls
+	printAndValidatePackagedFiles, pack, ls,
+	generateManifest,
+	verifySignature,
+	createSignatureArchive,
+	signPackage,
 } from '../package';
 import { createVSIX } from '../api';
 import { ManifestPackage } from '../manifest';
@@ -26,6 +30,7 @@ import { tmpdir } from 'os';
 import { stripVTControlCharacters } from 'util';
 import { spawnSync } from 'child_process';
 import { XMLManifest, parseXmlManifest, parseContentTypes } from '../xml';
+import { readVSIXPackage, readZip } from '../zip';
 import { flatten, log } from '../util';
 import { validatePublisher } from '../validation';
 import * as jsonc from 'jsonc-parser';
@@ -243,6 +248,100 @@ describe('collect', function () {
 		]);
 	});
 
+	it('manifest.files includes the root license file without listing it', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+		const manifestCopy = { ...manifest, files: manifest.files?.filter(file => file !== 'LICENSE') };
+		const warnings: string[] = [];
+		const originalWarn = log.warn;
+		log.warn = message => warnings.push(message);
+
+		let files: IFile[];
+		let filesWithListedLicense: IFile[];
+		try {
+			files = await collect(manifestCopy, { cwd });
+			filesWithListedLicense = await collect(manifest, { cwd });
+		} finally {
+			log.warn = originalWarn;
+		}
+
+		await testPrintAndValidatePackagedFiles(files, cwd, manifestCopy, {}, false, false);
+
+		assert.deepStrictEqual(warnings.filter(warning => /LICENSE/.test(warning)), []);
+		assert.deepStrictEqual(files.map(f => f.path).sort(), filesWithListedLicense.map(f => f.path).sort());
+	});
+
+	describe('license with manifest.files', () => {
+		async function packWithLicenses(files: string[], licenses: string[]) {
+			const cwd = fs.mkdtempSync(path.join(testDir, 'license-'));
+			fs.mkdirSync(path.join(cwd, 'out'));
+			fs.writeFileSync(path.join(cwd, 'out', 'extension.js'), '');
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(createManifest({ license: 'MIT', files })));
+
+			for (const license of licenses) {
+				fs.writeFileSync(path.join(cwd, license), `${license} text`);
+			}
+
+			const packagePath = getVisxOutputPath();
+			const warnings: string[] = [];
+			const originalWarn = log.warn;
+			log.warn = message => warnings.push(message);
+
+			try {
+				await pack({ cwd, packagePath, dependencies: false });
+			} finally {
+				log.warn = originalWarn;
+			}
+
+			const { xmlManifest } = await readVSIXPackage(packagePath);
+
+			return {
+				// readZip lowercases entry names
+				entries: await readZip(packagePath, name => /licen[cs]e/i.test(name)),
+				license: xmlManifest.PackageManifest.Metadata[0].License?.[0],
+				licenseAssets: xmlManifest.PackageManifest.Assets[0].Asset
+					.filter(asset => asset.$.Type === 'Microsoft.VisualStudio.Services.Content.License')
+					.map(asset => asset.$.Path),
+				licenseWarnings: warnings.filter(warning => /LICENSE/.test(warning)),
+			};
+		}
+
+		it('should package an unlisted root license file', async () => {
+			const result = await packWithLicenses(['out'], ['LICENSE.md']);
+
+			assert.deepStrictEqual(result.licenseWarnings, []);
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.md']);
+			assert.strictEqual(result.entries.get('extension/license.md')!.toString('utf8'), 'LICENSE.md text');
+			assert.strictEqual(result.license, 'extension/LICENSE.md');
+			assert.deepStrictEqual(result.licenseAssets, ['extension/LICENSE.md']);
+		});
+
+		it('should package only the first by name of several unlisted root license files', async () => {
+			const result = await packWithLicenses(['out'], ['LICENSE.txt', 'LICENSE']);
+
+			assert.deepStrictEqual(result.licenseWarnings, []);
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.txt']);
+			assert.strictEqual(result.entries.get('extension/license.txt')!.toString('utf8'), 'LICENSE text');
+			assert.strictEqual(result.license, 'extension/LICENSE.txt');
+			assert.deepStrictEqual(result.licenseAssets, ['extension/LICENSE.txt']);
+		});
+
+		it('should keep a listed license file that LICENSE would be renamed to', async () => {
+			const result = await packWithLicenses(['out', 'LICENSE.txt'], ['LICENSE', 'LICENSE.txt']);
+
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.txt']);
+			assert.strictEqual(result.entries.get('extension/license.txt')!.toString('utf8'), 'LICENSE.txt text');
+			assert.strictEqual(result.license, 'extension/LICENSE.txt');
+		});
+
+		it('should keep using a listed license file when other root license files exist', async () => {
+			const result = await packWithLicenses(['out', 'LICENSE.md'], ['LICENSE', 'LICENSE.md']);
+
+			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.md']);
+			assert.strictEqual(result.license, 'extension/LICENSE.md');
+		});
+	});
+
 	it('does not assume an extension with many JavaScript files is unbundled', async () => {
 		const cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-js-count-'));
 		try {
@@ -347,6 +446,7 @@ describe('collect', function () {
 		assert.deepStrictEqual(names, [
 			'[Content_Types].xml',
 			'extension.vsixmanifest',
+			'extension/LICENSE.txt',
 			'extension/package.json',
 			'extension/readme.md',
 		]);
@@ -3367,7 +3467,71 @@ describe('MarkdownProcessor', () => {
 		const processor = new ReadmeProcessor(manifest, {});
 		const readme = { path: 'extension/readme.md', contents };
 
-		await throws(() => processor.onFile(readme));
+		await assert.rejects(processor.onFile(readme), /SVG data URLs are not allowed/);
+	});
+
+	it('should not rewrite Markdown image data URLs, issue #1196', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+		const contents = `![dot](${dataUrl})\n\n![shot](images/shot.png)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		const actual = await read(await processor.onFile(readme));
+		assert.strictEqual(
+			actual,
+			`![dot](${dataUrl})\n\n![shot](https://github.com/username/repository/raw/HEAD/images/shot.png)`
+		);
+	});
+
+	it('should allow Markdown image data URLs without a repository, issue #1196', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+		};
+		const contents = `![dot](data:image/png;base64,iVBORw0KGgo=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		assert.strictEqual(await read(await processor.onFile(readme)), contents);
+	});
+
+	it('should prevent SVG data urls in Markdown images', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const contents = `![icon](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		await assert.rejects(processor.onFile(readme), /SVG data URLs are not allowed/);
+	});
+
+	it('should prevent non-image data urls in Markdown images', async () => {
+		const manifest = {
+			name: 'test',
+			publisher: 'mocha',
+			version: '0.0.1',
+			engines: Object.create(null),
+			repository: 'https://github.com/username/repository',
+		};
+		const contents = `![page](data:text/html;base64,PGgxPmhpPC9oMT4=)`;
+		const processor = new ReadmeProcessor(manifest, {});
+		const readme = { path: 'extension/readme.md', contents };
+
+		await assert.rejects(processor.onFile(readme), /must come from an HTTPS source/);
 	});
 
 	it('should allow img tags spanning across lines, issue #904', async () => {
@@ -3597,6 +3761,24 @@ describe('LicenseProcessor', () => {
 
 		assert.strictEqual(logs.length, 0);
 	});
+
+	it('should only detect default license files at the extension root', async () => {
+		const cases: [string, string | undefined][] = [
+			['extension/LICENSE', 'extension/LICENSE.txt'],
+			['extension/licence.MD', 'extension/licence.MD'],
+			['extension/License.txt', 'extension/License.txt'],
+			['extension/out/LICENSE', undefined],
+			['extension/LICENSE-MIT', undefined],
+			['extension/LICENSE.rst', undefined],
+			['LICENSE', undefined],
+		];
+
+		for (const [filePath, expected] of cases) {
+			const processor = new LicenseProcessor(createManifest(), {});
+			await processor.onFile({ path: filePath, contents: '' });
+			assert.strictEqual(processor.vsix.license, expected, filePath);
+		}
+	});
 });
 
 describe('version', function () {
@@ -3726,6 +3908,145 @@ describe('writeVsix', function () {
 		} finally {
 			await fs.promises.rm(testDir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('vsce-sign', function () {
+	this.timeout(60_000);
+
+	const vsceSign = require('@vscode/vsce-sign');
+	const original = { ...vsceSign };
+	const vsceSignDir = path.dirname(path.dirname(require.resolve('@vscode/vsce-sign')));
+	const hasBinary = fs.existsSync(path.join(vsceSignDir, 'bin', process.platform === 'win32' ? 'vsce-sign.exe' : 'vsce-sign'));
+	const missingBinary = /binary is missing, most likely because your package manager blocked its install script[\s\S]*npm approve-scripts @vscode\/vsce-sign && npm rebuild @vscode\/vsce-sign[\s\S]*--allow-scripts=@vscode\/vsce-sign[\s\S]*pnpm approve-builds/;
+	let testDir: string;
+	let originalExitCode: typeof process.exitCode;
+	let logged: string[];
+	let originalLog: typeof console.log;
+
+	beforeEach(() => {
+		testDir = fs.mkdtempSync(path.join(fixture(''), 'vsce-test-'));
+		originalExitCode = process.exitCode;
+		logged = [];
+		originalLog = console.log;
+		console.log = (...args: unknown[]) => void logged.push(args.join(' '));
+	});
+
+	afterEach(async () => {
+		console.log = originalLog;
+		process.exitCode = originalExitCode;
+		Object.assign(vsceSign, original);
+		await fs.promises.rm(testDir, { recursive: true, force: true });
+	});
+
+	// Loads the real vsce-sign code from an installed copy without the binary that its install script would add.
+	function useVsceSignWithoutBinary(): void {
+		const copyDir = path.join(testDir, 'node_modules', '@vscode', 'vsce-sign');
+		fs.cpSync(vsceSignDir, copyDir, { recursive: true, filter: source => path.basename(source) !== 'bin' });
+		Object.assign(vsceSign, require(copyDir));
+	}
+
+	function result(code: string, didExecute: boolean, internalCode?: number) {
+		return new vsceSign.ExtensionSignatureVerificationResult(code, didExecute, internalCode, undefined);
+	}
+
+	async function packFixture(): Promise<string> {
+		const cwd = path.join(testDir, 'extension');
+		fs.mkdirSync(cwd);
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'demo', publisher: 'synthetic', version: '1.0.0', license: 'MIT', repository: 'https://github.com/example/demo', engines: { vscode: '*' } }));
+		fs.writeFileSync(path.join(cwd, 'LICENSE'), 'MIT');
+		const packagePath = path.join(testDir, 'extension.vsix');
+		await pack({ cwd, packagePath });
+		return packagePath;
+	}
+
+	describe('when the install script did not run', () => {
+		beforeEach(useVsceSignWithoutBinary);
+
+		it('explains it when generating a manifest', async () => {
+			await assert.rejects(generateManifest(path.join(testDir, 'extension.vsix')), missingBinary);
+		});
+
+		it('explains it when creating a signature archive', async () => {
+			await assert.rejects(createSignatureArchive(path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+		});
+
+		it('explains it when verifying a signature', async () => {
+			await assert.rejects(verifySignature(path.join(testDir, 'extension.vsix'), path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+		});
+
+		it('explains it when only the verify step is missing the binary, and removes the archive', async () => {
+			const sigzip = path.join(testDir, 'extension.signature.zip');
+			vsceSign.zip = async () => { await fs.promises.writeFile(sigzip, ''); return sigzip; };
+			await assert.rejects(verifySignature(path.join(testDir, 'extension.vsix'), path.join(testDir, 'm'), path.join(testDir, 's')), missingBinary);
+			assert.ok(!fs.existsSync(sigzip));
+			assert.deepStrictEqual(logged, []);
+			assert.strictEqual(process.exitCode, originalExitCode);
+		});
+
+		it('explains it before running the sign tool', async () => {
+			const packagePath = await packFixture();
+			const signTool = path.join(testDir, 'sign-tool');
+			fs.writeFileSync(signTool, '');
+			await assert.rejects(signPackage(packagePath, signTool), missingBinary);
+			assert.deepStrictEqual(fs.readdirSync(testDir).filter(f => f.includes('.signature.')), []);
+		});
+	});
+
+	describe('other failures', () => {
+		it('rejects with the original result when the binary ran and failed', async () => {
+			const failure = result('PackageIsUnreadable', true, 5);
+			vsceSign.generateManifest = async () => { throw failure; };
+			await assert.rejects(generateManifest('extension.vsix'), (err: unknown) => err === failure);
+		});
+
+		it('rejects with the original result when the binary could not run for another reason', async () => {
+			const failure = result('EACCES', false);
+			vsceSign.zip = async () => { throw failure; };
+			await assert.rejects(createSignatureArchive('m', 's'), (err: unknown) => err === failure);
+		});
+
+		it('rejects with the original error when it is not a vsce-sign result', async () => {
+			const failure = Object.assign(new Error('no such file'), { code: 'ENOENT' });
+			vsceSign.generateManifest = async () => { throw failure; };
+			await assert.rejects(generateManifest('extension.vsix'), (err: unknown) => err === failure);
+		});
+
+		it('still reports a failed verification and sets the exit code', async () => {
+			const sigzip = path.join(testDir, 'extension.signature.zip');
+			vsceSign.zip = async () => { await fs.promises.writeFile(sigzip, ''); return sigzip; };
+			vsceSign.verify = async () => result('SignatureIsInvalid', true, 31);
+			await verifySignature('extension.vsix', 'm', 's');
+			assert.deepStrictEqual(logged, ['Signature verification result: SignatureIsInvalid']);
+			assert.strictEqual(process.exitCode, 1);
+			assert.ok(!fs.existsSync(sigzip));
+		});
+	});
+
+	describe('with the real binary', () => {
+		before(function () {
+			if (!hasBinary) {
+				this.skip();
+			}
+		});
+
+		it('generates a manifest, creates a signature archive and verifies it', async () => {
+			const packagePath = await packFixture();
+			const manifestPath = await generateManifest(packagePath);
+			assert.strictEqual(manifestPath, path.join(testDir, 'extension.manifest'));
+			assert.ok(fs.statSync(manifestPath).size > 0);
+
+			const signaturePath = path.join(testDir, 'extension.signature.p7s');
+			fs.writeFileSync(signaturePath, 'synthetic signature');
+			const sigzipPath = await createSignatureArchive(manifestPath, signaturePath, path.join(testDir, 'extension.signature.zip'));
+			assert.ok(fs.statSync(sigzipPath).size > 0);
+
+			logged = [];
+			await verifySignature(packagePath, manifestPath, signaturePath);
+			assert.match(logged[0], /^Signature verification result: /);
+			assert.notStrictEqual(logged[0], 'Signature verification result: Success');
+			assert.strictEqual(process.exitCode, 1);
+		});
 	});
 });
 

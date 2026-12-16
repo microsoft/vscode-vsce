@@ -31,6 +31,14 @@ import { parsePackageSpec } from './packageSpec';
 
 const minimatchOptions: MinimatchOptions = { dot: true };
 
+/**
+ * Whether a path relative to the extension root is a license file that vsce
+ * picks up when package.json does not point to one with "SEE LICENSE IN".
+ */
+function isDefaultLicenseFile(filePath: string): boolean {
+	return /^licen[cs]e(\.(md|txt))?$/i.test(filePath);
+}
+
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
@@ -812,7 +820,7 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return `${isImage}[${title}](${link})`;
 				}
 
-				const isLinkRelative = !/^\w+:\/\//.test(link) && link[0] !== '#';
+				const isLinkRelative = !/^\w+:\/\//.test(link) && link[0] !== '#' && !/^data:/i.test(link);
 
 				if (!this.baseContentUrl && !this.baseImagesUrl) {
 					const asset = isImage ? 'image' : 'link';
@@ -940,8 +948,12 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					throw new Error(`Invalid image source in ${this.name}: ${src}`);
 				}
 
-				if (/^data:$/i.test(srcUrl.protocol) && /^image$/i.test(srcUrl.host) && /\/svg/i.test(srcUrl.pathname)) {
-					throw new Error(`SVG data URLs are not allowed in ${this.name}: ${src}`);
+				if (/^data:$/i.test(srcUrl.protocol) && /^image\//i.test(srcUrl.pathname)) {
+					if (/^image\/svg/i.test(srcUrl.pathname)) {
+						throw new Error(`SVG data URLs are not allowed in ${this.name}: ${src}`);
+					}
+
+					continue;
 				}
 
 				if (!/^https:$/i.test(srcUrl.protocol)) {
@@ -1098,7 +1110,7 @@ export class LicenseProcessor extends BaseProcessor {
 
 		if (!match || !match[1]) {
 			this.expectedLicenseName = 'LICENSE, LICENSE.md, or LICENSE.txt';
-			this.filter = name => /^extension\/licen[cs]e(\.(md|txt))?$/i.test(name);
+			this.filter = name => name.startsWith('extension/') && isDefaultLicenseFile(util.vsixPathToFilePath(name));
 		} else {
 			this.expectedLicenseName = match[1];
 			const regexp = new RegExp(`^${util.filePathToVsixPath(match[1])}$`);
@@ -1883,7 +1895,7 @@ async function collectFiles(
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	const { rawIgnore, filesExcludes } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
+	const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
 
 	// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
 	const parsedIgnore = rawIgnore
@@ -1902,13 +1914,15 @@ async function collectFiles(
 	);
 
 	const rules = createIgnoreRules(ignore, negate);
-	const files = (
+	const allFiles = (
 		await collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks, directory =>
 			rules.excludesDirectory(directory)
 		)
-	)
-		.filter(f => !/\r$/m.test(f))
-		.filter(f => rules.includes(f));
+	).filter(f => !/\r$/m.test(f));
+	const included = allFiles.filter(f => rules.includes(f));
+
+	// Like npm, package the license file even when the "files" property doesn't list it
+	const files = usesFilesProperty ? await includeDefaultLicenseFile(cwd, allFiles, included) : included;
 
 	// Remove files matching the exclude patterns of the "files" property, except for mandatory files
 	if (filesExcludes.length === 0) {
@@ -1924,17 +1938,40 @@ async function collectFiles(
 }
 
 /**
+ * Adds a root license file to the files that a package.json "files" allowlist selected, unless the
+ * allowlist already selected one. Only one regular file is added, picked by name so the result is
+ * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
+ * LICENSE.txt can't clash with another added license file.
+ */
+async function includeDefaultLicenseFile(cwd: string, allFiles: string[], included: string[]): Promise<string[]> {
+	if (included.some(isDefaultLicenseFile)) {
+		return included;
+	}
+
+	for (const file of allFiles.filter(isDefaultLicenseFile).sort()) {
+		const stat = await fs.promises.stat(path.join(cwd, file)).catch(() => undefined);
+
+		if (stat?.isFile()) {
+			return [...included, file];
+		}
+	}
+
+	return included;
+}
+
+/**
  * Reads the ignore rules from the .vscodeignore file (or `ignoreFile`). When there is none, derives
  * them from the "files" property of package.json: everything is ignored except the include patterns.
  * `filesExcludes` holds the exclude patterns of the "files" property, which must be applied last.
+ * `usesFilesProperty` tells whether the rules come from the "files" property.
  */
 async function readIgnoreRules(
 	cwd: string,
 	ignoreFile: string | undefined,
 	manifestFiles: string[] | undefined
-): Promise<{ rawIgnore: string; filesExcludes: string[] }> {
+): Promise<{ rawIgnore: string; filesExcludes: string[]; usesFilesProperty: boolean }> {
 	try {
-		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [] };
+		return { rawIgnore: await fs.promises.readFile(ignoreFile || path.join(cwd, '.vscodeignore'), 'utf8'), filesExcludes: [], usesFilesProperty: false };
 	} catch (err: any) {
 		if (err.code !== 'ENOENT' || ignoreFile) {
 			throw err;
@@ -1943,11 +1980,11 @@ async function readIgnoreRules(
 
 	// No .vscodeignore file exists and "files" property not used in package.json
 	if (!manifestFiles) {
-		return { rawIgnore: '', filesExcludes: [] };
+		return { rawIgnore: '', filesExcludes: [], usesFilesProperty: false };
 	}
 
 	const { includes, excludes } = splitFilesPatterns(manifestFiles);
-	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes };
+	return { rawIgnore: includes.map(file => `!${file}`).concat(['**']).join('\n\r'), filesExcludes: excludes, usesFilesProperty: true };
 }
 
 /**
@@ -2147,11 +2184,18 @@ export async function pack(options: IPackageOptions = {}): Promise<IPackageResul
 }
 
 // The parts of @vscode/vsce-sign that vsce uses. It is an optional dependency, so vsce must build without its types.
+interface IVsceSignResult {
+	readonly code: string;
+	readonly didExecute: boolean;
+	readonly output?: string;
+}
+
 interface IVsceSign {
 	generateManifest(vsixFilePath: string, manifestFilePath?: string): Promise<string>;
-	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<{ readonly code: string; readonly output?: string }>;
+	verify(vsixFilePath: string, signatureArchiveFilePath: string, verbose?: boolean): Promise<IVsceSignResult>;
 	zip(manifestFilePath: string, signatureFilePath: string, signatureArchiveFilePath?: string): Promise<string>;
 	readonly ExtensionSignatureVerificationCode: { readonly Success: string };
+	readonly ExtensionSignatureVerificationResult: new (...args: any[]) => IVsceSignResult;
 }
 
 // Load @vscode/vsce-sign only when signing, so everything else works without it.
@@ -2193,6 +2237,33 @@ export async function signPackage(packageFile: string, signTool: string): Promis
 	return createSignatureArchive(manifestFile, signatureFile, signatureZip);
 }
 
+// vsce-sign's install script puts its binary in place, and package managers can block that script.
+// A missing binary surfaces as an ENOENT result that was never executed, either rejected or returned.
+function isVsceSignBinaryMissing(vsceSign: IVsceSign, result: unknown): boolean {
+	return result instanceof vsceSign.ExtensionSignatureVerificationResult && !result.didExecute && result.code === 'ENOENT';
+}
+
+const vsceSignBinaryMissingMessage = `The @vscode/vsce-sign binary is missing, most likely because your package manager blocked its install script. Signing needs it.
+Allow the install script for @vscode/vsce-sign:
+  npm project:       npm approve-scripts @vscode/vsce-sign && npm rebuild @vscode/vsce-sign
+  npm global or npx: add --allow-scripts=@vscode/vsce-sign to your "npm install -g" or "npx" command
+  pnpm:              pnpm approve-builds, then select @vscode/vsce-sign
+See https://github.com/microsoft/vscode-vsce#signing`;
+
+async function runVsceSign<T>(task: (vsceSign: IVsceSign) => Promise<T>): Promise<T> {
+	const vsceSign = loadVsceSign();
+	let result: T;
+	try {
+		result = await task(vsceSign);
+	} catch (err) {
+		throw isVsceSignBinaryMissing(vsceSign, err) ? new Error(vsceSignBinaryMissingMessage) : err;
+	}
+	if (isVsceSignBinaryMissing(vsceSign, result)) {
+		throw new Error(vsceSignBinaryMissingMessage);
+	}
+	return result;
+}
+
 // Generate the signature manifest file
 export async function generateManifest(packageFile: string, outputFile?: string): Promise<string> {
 	if (!outputFile) {
@@ -2200,14 +2271,14 @@ export async function generateManifest(packageFile: string, outputFile?: string)
 		const packageName = path.basename(packageFile, '.vsix');
 		outputFile = path.join(packageFolder, `${packageName}.manifest`);
 	}
-	return loadVsceSign().generateManifest(packageFile, outputFile);
+	return runVsceSign(vsceSign => vsceSign.generateManifest(packageFile, outputFile));
 }
 
 export async function verifySignature(packageFile: string, manifestFile: string, signatureFile: string): Promise<void> {
 	const vsceSign = loadVsceSign();
 	const sigzipPath = await createSignatureArchive(manifestFile, signatureFile);
 	try {
-		const result = await vsceSign.verify(packageFile, sigzipPath, true);
+		const result = await runVsceSign(vsceSign => vsceSign.verify(packageFile, sigzipPath, true));
 		console.log(`Signature verification result: ${result.code}`);
 		if (result.output) {
 			console.log(result.output)
@@ -2222,7 +2293,7 @@ export async function verifySignature(packageFile: string, manifestFile: string,
 
 // Create a signature zip file containing the manifest and signature file
 export async function createSignatureArchive(manifestFile: string, signatureFile: string, outputFile?: string): Promise<string> {
-	return loadVsceSign().zip(manifestFile, signatureFile, outputFile)
+	return runVsceSign(vsceSign => vsceSign.zip(manifestFile, signatureFile, outputFile));
 }
 
 export async function packageCommand(options: IPackageOptions = {}): Promise<any> {

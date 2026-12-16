@@ -21,6 +21,17 @@ In order to save credentials safely, this project uses [`@napi-rs/keyring`](http
 
 Signing (`--sign-tool`, `generate-manifest`, `verify-signature`, and `publish` with `--manifestPath` and `--signaturePath`) uses [`@vscode/vsce-sign`](https://www.npmjs.com/package/@vscode/vsce-sign), an optional dependency that npm installs by default. If it can't be installed, for example because it doesn't support your platform, the rest of `vsce` still works and only signing fails. Publishing with a signature archive made elsewhere (`--sigzipPath`) doesn't need it.
 
+`@vscode/vsce-sign` puts its platform binary in place with a `postinstall` script. Package managers that block dependency install scripts skip it: npm 12 by default, pnpm 10 and later, and any install with `--ignore-scripts`. The signing commands then stop with an error that says so. To sign, allow the script for `@vscode/vsce-sign`:
+
+| How you installed `vsce` | What to run |
+| --- | --- |
+| npm, in a project | `npm approve-scripts @vscode/vsce-sign`, then `npm rebuild @vscode/vsce-sign` (npm 12 also accepts `npm install-scripts approve`) |
+| npm, globally | `npm install -g @vscode/vsce --allow-scripts=@vscode/vsce-sign` |
+| npx | `npx --allow-scripts=@vscode/vsce-sign @vscode/vsce <command>` |
+| pnpm | `pnpm approve-builds` (with `-g` for global installs), then select `@vscode/vsce-sign` |
+
+If your npm configuration sets `ignore-scripts=true`, also pass `--ignore-scripts=false` to `npm rebuild`.
+
 ### Upgrading saved PATs
 
 When a command needs a saved Personal Access Token and the publisher has none in the current native credential store, `vsce` checks for that publisher's old `keytar` credential. If one is found in an interactive terminal, it offers:
