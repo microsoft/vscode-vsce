@@ -989,22 +989,41 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 
 		const project = match.groups.project.replace(/\.git$/i, '');
 		const branchName = githostBranch ? githostBranch : 'HEAD';
+		const directory = this.getRepositoryDirectory();
+		const branchPath = directory ? `${branchName}/${directory}` : branchName;
 
 		if (/^github/.test(match.groups.domain)) {
 			return {
-				content: `https://github.com/${project}/blob/${branchName}`,
-				images: `https://github.com/${project}/raw/${branchName}`,
+				content: `https://github.com/${project}/blob/${branchPath}`,
+				images: `https://github.com/${project}/raw/${branchPath}`,
 				repository: `https://github.com/${project}`,
 			};
 		} else if (/^gitlab/.test(match.groups.domain)) {
 			return {
-				content: `https://gitlab.com/${project}/-/blob/${branchName}`,
-				images: `https://gitlab.com/${project}/-/raw/${branchName}`,
+				content: `https://gitlab.com/${project}/-/blob/${branchPath}`,
+				images: `https://gitlab.com/${project}/-/raw/${branchPath}`,
 				repository: `https://gitlab.com/${project}`,
 			};
 		}
 
 		return undefined;
+	}
+
+	// npm's repository.directory: the extension's folder inside a monorepo
+	private getRepositoryDirectory(): string | undefined {
+		const repository = this.manifest.repository;
+
+		if (!repository || typeof repository !== 'object' || typeof repository.directory !== 'string') {
+			return undefined;
+		}
+
+		const directory = path.posix.normalize(repository.directory.replace(/\\/g, '/')).replace(/^\/+|\/+$/g, '');
+
+		if (directory === '' || directory === '.' || directory === '..' || directory.startsWith('../')) {
+			return undefined;
+		}
+
+		return encodeURI(directory);
 	}
 }
 
