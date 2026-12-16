@@ -1,11 +1,14 @@
 import { exec } from 'child_process';
 import * as fs from 'fs/promises';
 import * as path from 'path';
+import * as semver from 'semver';
 import { promisify } from 'util';
 import { convertPathToPattern } from 'tinyglobby';
 import { exists, findPnpmWorkspace, PackagedFolder } from './packageManager';
 
 interface PackageJson {
+	readonly name: string;
+	readonly version: string;
 	readonly dependencies?: Record<string, string>;
 	readonly optionalDependencies?: Record<string, string>;
 	readonly peerDependencies?: Record<string, string>;
@@ -57,12 +60,7 @@ async function resolveDependency(from: string, name: string): Promise<string | u
 
 // pnpm's installed graph includes packageExtensions and overrides, which don't
 // change package.json. Use the names, not the virtual paths reported for hoisted installs.
-async function listProductionDependencies(cwd: string, workspace?: string): Promise<PnpmListNode | undefined> {
-	if (!await exists(path.join(cwd, 'node_modules', '.modules.yaml')) &&
-		(!workspace || !await exists(path.join(workspace, 'node_modules', '.modules.yaml')))) {
-		// Linked-only workspaces and copied installations may have no pnpm metadata.
-		return undefined;
-	}
+async function listProductionDependencies(cwd: string, workspace?: string): Promise<PnpmListNode> {
 	const filter = workspace ? '--filter . ' : '';
 	const { stdout } = await promisify(exec)(`pnpm ${filter}list --prod --json --depth=99999`, {
 		cwd, maxBuffer: 256 * 1024 * 1024,
@@ -87,8 +85,26 @@ async function removalSelectors(cwd: string): Promise<string[]> {
 	return Object.keys(lock?.overrides ?? {}).filter(key => lock.overrides[key] === '-');
 }
 
+function matchesRemoval(selector: string, parent: PackageJson, name: string, spec: string): boolean {
+	// In `parent@^1>child@>=2`, only the first `>` separates the packages.
+	const separator = selector.search(/(?<![@\s|])>/);
+	if (separator !== -1) {
+		const from = selector.slice(0, separator);
+		if (from !== parent.name && !(from.startsWith(`${parent.name}@`) &&
+			semver.satisfies(parent.version, from.slice(parent.name.length + 1)))) {
+			return false;
+		}
+		selector = selector.slice(separator + 1);
+	}
+	if (!selector.startsWith(`${name}@`)) {
+		return selector === name;
+	}
+	const range = selector.slice(name.length + 1);
+	return range === spec || (semver.validRange(range) !== null && semver.validRange(spec) !== null && semver.intersects(range, spec));
+}
+
 // Read each installed package once, including when several paths reach it or there is a cycle.
-async function getInstalledGraph(cwd: string, entryPoints?: string[]): Promise<InstalledPackage[]> {
+async function getInstalledGraph(cwd: string, lockfileDir: string, project?: PnpmListNode, entryPoints?: string[]): Promise<InstalledPackage[]> {
 	const installed = new Map<string, InstalledPackage>();
 	const get = (realPath: string, listed?: PnpmListNode) => {
 		let pkg = installed.get(realPath);
@@ -99,9 +115,7 @@ async function getInstalledGraph(cwd: string, entryPoints?: string[]): Promise<I
 		return pkg;
 	};
 
-	const realPath = await fs.realpath(cwd);
-	const workspace = await findPnpmWorkspace(realPath);
-	const root = get(realPath, await listProductionDependencies(realPath, workspace));
+	const root = get(cwd, project);
 	let removals: string[] | undefined;
 	for (const pkg of installed.values()) {
 		const manifest: PackageJson = JSON.parse(await fs.readFile(path.join(pkg.realPath, 'package.json'), 'utf8'));
@@ -111,13 +125,12 @@ async function getInstalledGraph(cwd: string, entryPoints?: string[]): Promise<I
 		const useManifest = pkg === root || !listed || listed.version.startsWith('link:');
 		const dependencies = new Set(Object.keys(listed?.dependencies ?? {}));
 		if (useManifest) {
-			for (const name of Object.keys(manifest.dependencies ?? {})) {
+			for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
 				if (dependencies.has(name)) {
 					continue;
 				}
-				removals ??= await removalSelectors(workspace ?? realPath);
-				if (!removals.some(key => key === name || key.startsWith(`${name}@`) ||
-					key.endsWith(`>${name}`) || key.includes(`>${name}@`))) {
+				removals ??= await removalSelectors(lockfileDir);
+				if (!removals.some(key => matchesRemoval(key, manifest, name, spec))) {
 					dependencies.add(name);
 				}
 			}
@@ -200,22 +213,35 @@ function findDependency(from: Package, name: string): Package | undefined {
 	return undefined;
 }
 
-// Workspace roots can contain other projects' installs. pnpm also allows both
-// stores to be moved out of node_modules, including into the extension itself.
-async function getRootIgnores(cwd: string): Promise<string[]> {
-	const ignore = ['**/node_modules/**', '.pnpm/**', '.pnpm-store/**'];
-	const modules = path.join(cwd, 'node_modules');
-	const metadata = path.join(modules, '.modules.yaml');
-	if (await exists(metadata)) {
+// Store paths are relative to the node_modules containing the metadata, which
+// can be at the workspace root even when the stores are inside a member.
+async function getInstall(cwd: string, workspace?: string) {
+	const stores = new Set<string>();
+	let hasMetadata = false;
+	for (const dir of new Set([cwd, workspace ?? cwd])) {
+		const modules = path.join(dir, 'node_modules');
+		const metadata = path.join(modules, '.modules.yaml');
+		if (!await exists(metadata)) {
+			continue;
+		}
+		hasMetadata = true;
 		const { parse } = await import('yaml');
 		const settings = parse(await fs.readFile(metadata, 'utf8'));
-		for (const dir of [settings?.storeDir, settings?.virtualStoreDir]) {
-			if (typeof dir === 'string') {
-				const relative = path.relative(cwd, path.resolve(modules, dir));
-				if (relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
-					ignore.push(`${convertPathToPattern(relative)}/**`);
-				}
+		for (const store of [settings?.storeDir, settings?.virtualStoreDir]) {
+			if (typeof store === 'string') {
+				stores.add(path.resolve(modules, store));
 			}
+		}
+	}
+	return { stores, hasMetadata };
+}
+
+function getIgnores(folder: string, stores: Set<string>): string[] {
+	const ignore = ['**/node_modules/**', '.pnpm/**', '.pnpm-store/**'];
+	for (const store of stores) {
+		const relative = path.relative(folder, store);
+		if (relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
+			ignore.push(`${convertPathToPattern(relative)}/**`);
 		}
 	}
 	return ignore;
@@ -226,11 +252,15 @@ async function getRootIgnores(cwd: string): Promise<string[]> {
  * node_modules tree, without copying the virtual store or mutating the install.
  */
 export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): Promise<PackagedFolder[]> {
-	const ignore = await getRootIgnores(cwd);
+	const realPath = await fs.realpath(cwd);
+	const workspace = await findPnpmWorkspace(realPath);
+	const { stores, hasMetadata } = await getInstall(realPath, workspace);
 	if (entryPoints?.length === 0) {
-		return [{ realPath: cwd, packagedPath: cwd, ignore }];
+		return [{ realPath, packagedPath: cwd, ignore: getIgnores(realPath, stores) }];
 	}
-	const graph = await getInstalledGraph(cwd, entryPoints);
+	// Linked-only workspaces and copied installations may have no pnpm metadata.
+	const project = hasMetadata ? await listProductionDependencies(realPath, workspace) : undefined;
+	const graph = await getInstalledGraph(realPath, workspace ?? realPath, project, entryPoints);
 	const local = getLocalPackages(graph);
 	const root: Package = { source: graph[0], packagedPath: cwd, children: new Map() };
 	const packages = [root];
@@ -256,6 +286,6 @@ export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): 
 		}
 	}
 	return packages.map(({ source, packagedPath }) => ({
-		realPath: source.realPath, packagedPath, ignore: source === root.source ? ignore : ['**/node_modules/**'],
+		realPath: source.realPath, packagedPath, ignore: getIgnores(source.realPath, stores),
 	}));
 }

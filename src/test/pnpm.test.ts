@@ -155,13 +155,17 @@ describe('pnpm', function () {
 	it('distinguishes overrides removing direct and linked dependencies from a stale install', async () => {
 		writePackage(cwd, { dependencies: { lib: 'workspace:*', removed: '*' } });
 		const lib = path.join(root, 'packages', 'lib');
-		writePackage(lib, { dependencies: { '@scope/removed': '*' } });
+		writePackage(lib, { name: '@scope/lib', dependencies: { '@scope/removed': '^1.2.0' } });
 		link(path.join(cwd, 'node_modules'), 'lib', lib);
 		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
-		fs.writeFileSync(path.join(root, 'pnpm-lock.yaml'), "overrides:\n  removed: '-'\n  lib>@scope/removed: '-'\n");
+		const lockfile = path.join(root, 'pnpm-lock.yaml');
+		fs.writeFileSync(lockfile, "overrides:\n  removed: '-'\n  '@scope/lib@1>@scope/removed@>=1': '-'\n");
 		assert.deepStrictEqual((await list({ cwd })).sort(), ['node_modules/lib/package.json', 'package.json']);
-		writePackage(lib, { dependencies: { stale: '*' } });
-		await assert.rejects(list({ cwd }), /Missing dependency 'stale'/);
+
+		for (const selector of ['other>@scope/removed', '@scope/lib@2>@scope/removed', '@scope/removed@2']) {
+			fs.writeFileSync(lockfile, `overrides:\n  removed: '-'\n  '${selector}': '-'\n`);
+			await assert.rejects(list({ cwd }), /Missing dependency '@scope\/removed'/, selector);
+		}
 	});
 
 	it('rejects an alias cycle that would load a second instance of the same package', async () => {
@@ -224,6 +228,22 @@ describe('pnpm', function () {
 		writePackage(path.join(cwd, 'store l'), {});
 		writePackage(path.join(cwd, 'virtual'), {});
 		assert.deepStrictEqual((await list({ cwd, dependencies: false })).sort(), ['package.json', 'store l/package.json']);
+	});
+
+	it('excludes stores inside the extension configured at the workspace root', async () => {
+		writePackage(cwd, {});
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		const modules = path.join(root, 'node_modules');
+		fs.mkdirSync(modules);
+		fs.writeFileSync(path.join(modules, '.modules.yaml'), JSON.stringify({
+			storeDir: path.join(cwd, 'cache', 'v11'),
+			virtualStoreDir: '../packages/extension/virtual',
+		}));
+		fs.mkdirSync(path.join(cwd, 'cache', 'v11'), { recursive: true });
+		fs.writeFileSync(path.join(cwd, 'cache', 'v11', 'index.db'), '');
+		fs.mkdirSync(path.join(cwd, 'virtual'));
+		fs.writeFileSync(path.join(cwd, 'virtual', 'lock.yaml'), '');
+		assert.deepStrictEqual(await listFiles({ cwd, packageManager: PackageManager.None }), ['package.json']);
 	});
 
 	it('rejects missing required packages and invalid names but honors --no-dependencies', async () => {
