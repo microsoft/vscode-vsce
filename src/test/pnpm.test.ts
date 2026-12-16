@@ -6,7 +6,7 @@ import { listFileEntries as listPackageFiles, PackageManager } from '../api';
 import { listFileEntries, pack, prepublish } from '../package';
 import { patchOptionsWithManifest } from '../util';
 import { detectPnpm } from '../npm';
-import { findExecutable, getPnpmCommand, getPnpmDependencyPaths, PnpmDependency as TestDependency, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../pnpm';
+import { getPnpmCommand, getPnpmDependencyPaths, PnpmDependency as TestDependency, runPnpm } from '../pnpm';
 
 describe('pnpm dependencies', () => {
 	const root = (dependencies: Record<string, TestDependency>): TestDependency => ({
@@ -489,6 +489,7 @@ describe('pnpm list fixtures', () => {
 });
 
 describe('pnpm command', () => {
+	const pnpmListArgs = ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.'];
 	const windows = (files: string[], env: NodeJS.ProcessEnv = {}) => ({
 		platform: 'win32' as const,
 		env: { Path: 'C:\\Program Files\\nodejs;C:\\tools', PATHEXT: '.COM;.EXE;.BAT;.CMD', ...env },
@@ -528,9 +529,9 @@ describe('pnpm command', () => {
 
 	it('follows PATH order and PATHEXT order on Windows', () => {
 		const files = ['C:\\Program Files\\nodejs\\pnpm.cmd', 'C:\\tools\\pnpm.exe'];
-		assert.strictEqual(findExecutable('pnpm', windows(files)), 'C:\\Program Files\\nodejs\\pnpm.cmd');
+		assert.strictEqual(getPnpmCommand(['--version'], windows(files))?.command, '"C:\\Program Files\\nodejs\\pnpm.cmd" --version');
 		assert.strictEqual(
-			findExecutable('pnpm', windows(['C:\\tools\\pnpm.cmd', 'C:\\tools\\pnpm.exe'])),
+			getPnpmCommand(['--version'], windows(['C:\\tools\\pnpm.cmd', 'C:\\tools\\pnpm.exe']))?.command,
 			'C:\\tools\\pnpm.exe'
 		);
 	});
@@ -540,8 +541,8 @@ describe('pnpm command', () => {
 			...windows(['C:\\my tools\\pnpm.bat']),
 			env: { PATH: ';"C:\\my tools";', PATHEXT: '' },
 		};
-		assert.strictEqual(findExecutable('pnpm', context), 'C:\\my tools\\pnpm.bat');
-		assert.strictEqual(findExecutable('pnpm', windows(['C:\\tools\\pnpm'])), undefined);
+		assert.strictEqual(getPnpmCommand(['--version'], context)?.command, '"C:\\my tools\\pnpm.bat" --version');
+		assert.strictEqual(getPnpmCommand(['--version'], windows(['C:\\tools\\pnpm'])), undefined);
 	});
 
 	it('uses the pnpm that started the process (npm_execpath) with the current Node.js', () => {
@@ -597,40 +598,31 @@ describe('pnpm command', () => {
 	});
 
 	it('quotes cmd.exe arguments only when needed and rejects unsafe characters', () => {
-		assert.strictEqual(quoteWindowsShellArgument('--filter'), '--filter');
-		assert.strictEqual(quoteWindowsShellArgument('.'), '.');
-		assert.strictEqual(quoteWindowsShellArgument('a b'), '"a b"');
-		assert.strictEqual(quoteWindowsShellArgument('a&b'), '"a&b"');
-		assert.strictEqual(quoteWindowsShellArgument('a', true), '"a"');
-		assert.throws(() => quoteWindowsShellArgument('%PATH%'), /Unsupported character/);
-		assert.throws(() => quoteWindowsShellArgument('a"b'), /Unsupported character/);
+		const context = windows(['C:\\tools\\pnpm.cmd']);
+		assert.strictEqual(getPnpmCommand(['--filter', '.', 'a b', 'a&b'], context)?.command, '"C:\\tools\\pnpm.cmd" --filter . "a b" "a&b"');
+		assert.throws(() => getPnpmCommand(['%PATH%'], context), /Unsupported character/);
+		assert.throws(() => getPnpmCommand(['a"b'], context), /Unsupported character/);
 	});
 
 	it('runs .bat files through cmd.exe and leaves POSIX scripts alone', () => {
-		assert.deepStrictEqual(toSpawnCommand('C:\\x\\pnpm.bat', ['a b'], { platform: 'win32' }), {
-			command: '"C:\\x\\pnpm.bat" "a b"',
+		assert.deepStrictEqual(getPnpmCommand(['a b'], windows(['C:\\tools\\pnpm.bat'])), {
+			command: '"C:\\tools\\pnpm.bat" "a b"',
 			args: [],
 			shell: true,
 		});
-		assert.deepStrictEqual(toSpawnCommand('/x/pnpm.cmd', ['a b'], { platform: 'darwin' }), {
-			command: '/x/pnpm.cmd',
+		assert.deepStrictEqual(getPnpmCommand(['a b'], posix(['/usr/bin/pnpm'])), {
+			command: '/usr/bin/pnpm',
 			args: ['a b'],
 			shell: false,
 		});
 	});
 
 	it('runs the pnpm found on this machine', async function () {
-		const command = getPnpmCommand(['--version']);
-		if (!command) {
-			if (process.env['VSCE_TEST_REQUIRE_PNPM']) {
-				assert.fail('pnpm was not found');
-			}
+		if (!process.env['VSCE_TEST_REQUIRE_PNPM'] && !getPnpmCommand(['--version'])) {
 			this.skip();
 		}
 
-		const result = await runCommand(command, process.cwd());
-		assert.strictEqual(result.status, 0, result.stderr);
-		assert.match(result.stdout.trim(), /^\d+\.\d+\.\d+/);
+		assert.match((await runPnpm(process.cwd(), ['--version'])).trim(), /^\d+\.\d+\.\d+/);
 	});
 });
 
@@ -701,10 +693,7 @@ describe('pnpm packaging', function () {
 	let root: string;
 
 	beforeEach(async function () {
-		if (!getPnpmCommand(['--version'])) {
-			if (process.env['VSCE_TEST_REQUIRE_PNPM']) {
-				assert.fail('pnpm was not found');
-			}
+		if (!process.env['VSCE_TEST_REQUIRE_PNPM'] && !getPnpmCommand(['--version'])) {
 			this.skip();
 		}
 		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-pnpm-'));
@@ -755,9 +744,7 @@ describe('pnpm packaging', function () {
 				...member('shared', ['a']),
 			});
 
-			const install = getPnpmCommand(['install', '--offline', `--config.store-dir=${path.join(root, 'store')}`])!;
-			const result = await runCommand(install, root);
-			assert.strictEqual(result.status, 0, result.stdout + result.stderr);
+			await runPnpm(root, ['install', '--offline', `--config.store-dir=${path.join(root, 'store')}`]);
 
 			const cwd = path.join(root, 'ext');
 			// The native realpath also expands Windows 8.3 names (RUNNER~1) in the temp folder.
@@ -795,6 +782,26 @@ describe('pnpm packaging', function () {
 });
 
 describe('pnpm options', () => {
+	it('uses the invoking pnpm for vscode:prepublish even if PATH points elsewhere', async () => {
+		const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-prepublish-'));
+		const previous = process.env.npm_execpath;
+		try {
+			const entry = path.join(cwd, 'pnpm.cjs');
+			await fs.promises.writeFile(entry, `require('fs').writeFileSync('args.json', JSON.stringify(process.argv.slice(2)))`);
+			process.env.npm_execpath = entry;
+			const manifest = { name: 'ext', version: '1.0.0', engines: { vscode: '*' }, scripts: { 'vscode:prepublish': 'build' } };
+			await prepublish(cwd, manifest, { usePnpm: true });
+			assert.deepStrictEqual(JSON.parse(await fs.promises.readFile(path.join(cwd, 'args.json'), 'utf8')), ['run', 'vscode:prepublish']);
+		} finally {
+			if (previous === undefined) {
+				delete process.env.npm_execpath;
+			} else {
+				process.env.npm_execpath = previous;
+			}
+			await fs.promises.rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	it('keeps the values of the existing PackageManager members', () => {
 		assert.deepStrictEqual(
 			[PackageManager.Npm, PackageManager.Yarn, PackageManager.None, PackageManager.Pnpm],

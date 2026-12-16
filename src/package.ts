@@ -25,6 +25,7 @@ import {
 	validateExtensionDependencies,
 } from './validation';
 import { DependencyPath, getDependencies, getInstalledPackageVersion, getPackageManager } from './npm';
+import { runPnpm } from './pnpm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
@@ -2134,6 +2135,11 @@ export async function prepublish(cwd: string, manifest: ManifestPackage, options
 	const prepublish = `${tool} run vscode:prepublish`;
 
 	console.log(`Executing prepublish script '${prepublish}'...`);
+
+	if (tool === 'pnpm') {
+		await runPnpm(cwd, ['run', 'vscode:prepublish'], 'inherit');
+		return;
+	}
 
 	await new Promise<void>((c, e) => {
 		// Use string command to avoid Node.js DEP0190 warning (args + shell: true is deprecated).

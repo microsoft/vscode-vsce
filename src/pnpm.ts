@@ -148,192 +148,121 @@ export function getPnpmDependencyPaths(
 	return queue.map(({ pkg, path }) => ({ localPath: pkg.localPath, path }));
 }
 
-/**
- * How to start a child process. When `shell` is true, `command` is a complete, already quoted
- * command line for `cmd.exe` and `args` is empty.
- */
-export interface SpawnCommand {
+interface SpawnCommand {
 	readonly command: string;
 	readonly args: string[];
 	readonly shell: boolean;
 	readonly env?: NodeJS.ProcessEnv;
 }
 
-/**
- * The environment used to find pnpm. Every field defaults to the current process, and exists so
- * tests can build Windows commands on any platform.
- */
-export interface CommandContext {
+interface CommandContext {
 	readonly platform?: NodeJS.Platform;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly execPath?: string;
 	readonly isExecutable?: (file: string) => boolean;
 }
 
-export const pnpmListArgs = ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.'];
-
-function getEnv(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform): string | undefined {
-	if (platform !== 'win32') {
-		return env[name];
-	}
-
-	// Environment variable names are case-insensitive on Windows (`Path` vs `PATH`).
-	const key = Object.keys(env).find(key => key.toUpperCase() === name.toUpperCase());
-	return key === undefined ? undefined : env[key];
-}
-
-function isExecutableFile(file: string, platform: NodeJS.Platform): boolean {
+function isExecutableFile(file: string): boolean {
 	try {
-		if (!fs.statSync(file).isFile()) {
+		fs.accessSync(file, fs.constants.X_OK);
+		return fs.statSync(file).isFile();
+	} catch (error) {
+		if (error instanceof Error && 'code' in error && ['ENOENT', 'EACCES', 'ENOTDIR', 'EPERM'].includes(String(error.code))) {
 			return false;
 		}
-		if (platform !== 'win32') {
-			fs.accessSync(file, fs.constants.X_OK);
-		}
-		return true;
-	} catch {
-		return false;
+		throw error;
 	}
 }
 
-/**
- * Finds an executable on `PATH` without running a shell. On Windows this tries each `PATHEXT`
- * extension and never looks in the current directory, unlike `cmd.exe`.
- */
-export function findExecutable(name: string, context: CommandContext = {}): string | undefined {
-	const platform = context.platform ?? process.platform;
-	const env = context.env ?? process.env;
-	const isExecutable = context.isExecutable ?? ((file: string) => isExecutableFile(file, platform));
-	const pathApi = platform === 'win32' ? path.win32 : path.posix;
-	const directories = (getEnv(env, 'PATH', platform) ?? '')
-		.split(platform === 'win32' ? ';' : ':')
-		.map(directory => directory.trim().replace(/^"(.*)"$/, '$1'))
-		.filter(directory => !!directory);
-	const extensions =
-		platform === 'win32'
-			? (getEnv(env, 'PATHEXT', platform) || '.COM;.EXE;.BAT;.CMD').split(';').filter(extension => !!extension)
-			: [''];
-
-	for (const directory of directories) {
-		for (const extension of extensions) {
-			const candidate = pathApi.join(directory, name + extension.toLowerCase());
-			if (isExecutable(candidate)) {
-				return candidate;
-			}
-		}
-	}
-
-	return undefined;
-}
-
-/**
- * Quotes an argument for a `cmd.exe` command line. `%` is rejected because `cmd.exe` expands it
- * even inside double quotes.
- */
-export function quoteWindowsShellArgument(argument: string, force = false): string {
+function quoteWindowsShellArgument(argument: string, force = false): string {
 	if (/[%"\r\n]/.test(argument)) {
 		throw new Error(`Unsupported character in command line argument: ${argument}`);
 	}
 	return force || !/^[\w\-.:\\/=@+,]+$/.test(argument) ? `"${argument}"` : argument;
 }
 
-/**
- * Builds the command that runs an executable file with the given arguments:
- * - JavaScript entry points run with the current Node.js binary.
- * - Windows batch files (`.cmd`, `.bat`) run through `cmd.exe`, because Node.js refuses to spawn
- *   them without a shell since the CVE-2024-27980 fix.
- * - Anything else runs directly.
- */
-export function toSpawnCommand(file: string, args: string[], context: CommandContext = {}): SpawnCommand {
-	const platform = context.platform ?? process.platform;
-	const extension = (platform === 'win32' ? path.win32 : path.posix).extname(file).toLowerCase();
-
-	if (extension === '.js' || extension === '.cjs' || extension === '.mjs') {
-		// When the API runs inside Electron, `process.execPath` is Electron itself.
-		return {
-			command: context.execPath ?? process.execPath,
-			args: [file, ...args],
-			shell: false,
-			env: { ELECTRON_RUN_AS_NODE: '1' },
-		};
-	}
-
-	if (platform === 'win32' && (extension === '.cmd' || extension === '.bat')) {
-		const commandLine = [
-			quoteWindowsShellArgument(file, true),
-			...args.map(argument => quoteWindowsShellArgument(argument)),
-		].join(' ');
-		return { command: commandLine, args: [], shell: true };
-	}
-
-	return { command: file, args, shell: false };
-}
-
-/**
- * Finds pnpm and returns the command that runs it with the given arguments. In order:
- * 1. The pnpm that started this process (`npm_execpath`, set by `pnpm run`/`pnpm exec`).
- * 2. `pnpm` on `PATH`.
- * 3. `corepack pnpm`, on a best-effort basis (Corepack isn't bundled with Node.js 25 and later).
- */
-export function getPnpmCommand(args: string[], context: CommandContext = {}): SpawnCommand | undefined {
-	const platform = context.platform ?? process.platform;
-	const env = context.env ?? process.env;
-	const execPath = getEnv(env, 'npm_execpath', platform);
-
-	if (execPath) {
-		const name = (platform === 'win32' ? path.win32 : path.posix).basename(execPath).toLowerCase();
-		// On Windows, an extensionless `pnpm` is a shell script that can't be spawned.
-		const pattern = platform === 'win32' ? /^pnpm\.(c?js|mjs|exe|cmd)$/ : /^pnpm(\.c?js|\.mjs)?$/;
-		if (pattern.test(name)) {
-			return toSpawnCommand(execPath, args, context);
+export function getPnpmCommand(
+	args: string[],
+	{ platform = process.platform, env = process.env, execPath = process.execPath, isExecutable = isExecutableFile }: CommandContext = {}
+): SpawnCommand | undefined {
+	const windows = platform === 'win32';
+	const paths = windows ? path.win32 : path.posix;
+	const variable = (name: string) => {
+		const key = windows ? Object.keys(env).find(key => key.toUpperCase() === name.toUpperCase()) : name;
+		return key && env[key];
+	};
+	const directories = (variable('PATH') ?? '').split(paths.delimiter);
+	const extensions = windows ? (variable('PATHEXT') || '.COM;.EXE;.BAT;.CMD').toLowerCase().split(';').filter(Boolean) : [''];
+	function find(name: string): string | undefined {
+		for (const entry of directories) {
+			const directory = entry.trim().replace(/^"(.*)"$/, '$1');
+			if (!directory) {
+				continue;
+			}
+			for (const extension of extensions) {
+				const file = paths.join(directory, name + extension);
+				if (isExecutable(file)) {
+					return file;
+				}
+			}
 		}
+		return undefined;
 	}
 
-	const pnpm = findExecutable('pnpm', context);
-	if (pnpm) {
-		return toSpawnCommand(pnpm, args, context);
+	// Prefer the invoking pnpm. On Windows its extensionless shim is a POSIX script.
+	const invoking = variable('npm_execpath');
+	const pattern = windows ? /^pnpm\.(c?js|mjs|exe|cmd)$/i : /^pnpm(\.[cm]?js)?$/i;
+	const pnpm = invoking && pattern.test(paths.basename(invoking)) ? invoking : find('pnpm');
+	const file = pnpm ?? find('corepack');
+	if (!file) {
+		return undefined;
 	}
-
-	const corepack = findExecutable('corepack', context);
-	if (corepack) {
-		const command = toSpawnCommand(corepack, ['pnpm', ...args], context);
-		return { ...command, env: { ...command.env, COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' } };
+	const argv = pnpm ? args : ['pnpm', ...args];
+	const options = pnpm ? {} : { env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' } };
+	if (/\.[cm]?js$/i.test(file)) {
+		// process.execPath may be Electron when vsce is used as a library.
+		return { command: execPath, args: [file, ...argv], shell: false, env: { ...options.env, ELECTRON_RUN_AS_NODE: '1' } };
 	}
-
-	return undefined;
+	if (windows && /\.(cmd|bat)$/i.test(file)) {
+		// Node requires a shell for batch files, and deprecates passing a separate args array to it.
+		const command = [quoteWindowsShellArgument(file, true), ...argv.map(arg => quoteWindowsShellArgument(arg))].join(' ');
+		return { command, args: [], shell: true, ...options };
+	}
+	return { command: file, args: argv, shell: false, ...options };
 }
 
-export function runCommand(command: SpawnCommand, cwd: string): Promise<{ status: number | null; stdout: string; stderr: string }> {
-	return new Promise((c, e) => {
+export async function runPnpm(cwd: string, args: string[], stdio: 'pipe' | 'inherit' = 'pipe'): Promise<string> {
+	const command = getPnpmCommand(args);
+	if (!command) {
+		throw new Error('Could not find pnpm. Install pnpm (https://pnpm.io/installation) and make sure it is on PATH.');
+	}
+	return new Promise((resolve, reject) => {
 		const child = cp.spawn(command.command, command.args, {
 			cwd,
 			shell: command.shell,
+			stdio: stdio === 'inherit' ? 'inherit' : ['ignore', 'pipe', 'pipe'],
 			windowsHide: true,
 			env: command.env ? { ...process.env, ...command.env } : process.env,
 		});
-		const stdout: Buffer[] = [];
-		const stderr: Buffer[] = [];
-		child.stdout.on('data', (data: Buffer) => stdout.push(data));
-		child.stderr.on('data', (data: Buffer) => stderr.push(data));
-		child.on('error', e);
-		child.on('close', status =>
-			c({ status, stdout: Buffer.concat(stdout).toString('utf8'), stderr: Buffer.concat(stderr).toString('utf8') })
-		);
+		let stdout = '';
+		let stderr = '';
+		child.stdout?.setEncoding('utf8').on('data', data => stdout += data);
+		child.stderr?.setEncoding('utf8').on('data', data => stderr += data);
+		child.on('error', reject);
+		child.on('close', (code, signal) => {
+			if (code === 0) {
+				resolve(stdout);
+			} else {
+				reject(new Error(`'pnpm ${args.join(' ')}' failed with ${signal ?? `exit code ${code}`}: ${stderr || stdout}`));
+			}
+		});
 	});
 }
 
 export async function getPnpmDependencies(cwd: string, packagedDependencies?: string[]): Promise<DependencyPath[]> {
-	const command = getPnpmCommand(pnpmListArgs);
-	if (!command) {
-		throw new Error('Could not find pnpm. Install pnpm (https://pnpm.io/installation) and make sure it is on PATH.');
-	}
-
-	const result = await runCommand(command, cwd);
-	if (result.status !== 0) {
-		throw new Error(`'pnpm ${pnpmListArgs.join(' ')}' failed with exit code ${result.status}: ${result.stderr}`);
-	}
+	const stdout = await runPnpm(cwd, ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.']);
 	const [root, ...dependencies] = getPnpmDependencyPaths(
-		JSON.parse(result.stdout) as PnpmDependency[],
+		JSON.parse(stdout),
 		packagedDependencies,
 		undefined,
 		dependency => fs.existsSync(dependency.path)
