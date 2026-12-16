@@ -45,7 +45,6 @@
 		"@secretlint/secretlint-rule-no-dotenv": "^14.0.1",
 		"@secretlint/source-creator": "^14.0.1",
 		"@secretlint/types": "^14.0.1",
-		"@vscode/vsce-sign": "^2.1.1",
 		"azure-devops-node-api": "^12.5.0",
 		"cockatiel": "^3.2.1",
 		"commander": "^12.1.0",
@@ -64,6 +63,9 @@
 		"xml2js": "^0.5.0",
 		"yauzl": "^3.4.0",
 		"yazl": "^2.5.1"
+	},
+	"optionalDependencies": {
+		"@vscode/vsce-sign": "^2.1.1"
 	},
 	"devDependencies": {
 		"@microsoft/api-extractor": "^7.59.0",
