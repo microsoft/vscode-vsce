@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as assert from 'assert';
 import { IListFilesOptions, listFiles } from '../package';
 import { ManifestPackage } from '../manifest';
+import nodeFs = require('fs');
 
 /**
  * These tests pin down the exact behaviour of the file collection layer:
@@ -597,6 +598,98 @@ describe('glob: .vscodeignore rules', function () {
 		const cwd = createExtension({ 'src/a.js': '' });
 
 		await assert.rejects(() => list(cwd, { ignoreFile: path.join(cwd, 'does-not-exist.ignore') }));
+	});
+});
+
+describe('glob: skipping ignored directories', function () {
+	this.timeout(60000);
+
+	async function listAndReadDirectories(
+		cwd: string,
+		options: Partial<IListFilesOptions> = {}
+	): Promise<{ files: string[]; readDirectories: string[] }> {
+		// The `fs` namespace import is read-only, so patch the module itself
+		const readdir = nodeFs.readdir;
+		const readDirectories: string[] = [];
+		nodeFs.readdir = ((dir: fs.PathLike, ...args: unknown[]) => {
+			readDirectories.push(path.relative(cwd, String(dir)).replace(/\\/g, '/'));
+			return (readdir as (...args: unknown[]) => void)(dir, ...args);
+		}) as typeof fs.readdir;
+
+		try {
+			return { files: await list(cwd, options), readDirectories };
+		} finally {
+			nodeFs.readdir = readdir;
+		}
+	}
+
+	const worktrees = {
+		'src/a.js': '',
+		'.worktrees/wt/.git': '',
+		'.worktrees/wt/src/a.js': '',
+		'.worktrees/wt/node_modules/pkg/index.js': '',
+	};
+
+	it('should not read a directory that is ignored', async () => {
+		const cwd = createExtension({ ...worktrees, '.vscodeignore': '.worktrees\n' });
+		const { files, readDirectories } = await listAndReadDirectories(cwd);
+
+		assert.deepStrictEqual(files, ['package.json', 'src/a.js']);
+		assert.deepStrictEqual(readDirectories.filter(d => d.startsWith('.worktrees')), []);
+	});
+
+	it('should not read directories left out of the files property', async () => {
+		const cwd = createExtension(worktrees, { manifest: { ...defaultManifest, files: ['src/**'] } });
+		const { files, readDirectories } = await listAndReadDirectories(cwd);
+
+		assert.deepStrictEqual(files, ['package.json', 'src/a.js']);
+		assert.deepStrictEqual(readDirectories.filter(d => d.startsWith('.worktrees')), []);
+	});
+
+	it('should read an ignored directory when a negation could include a file in it', async () => {
+		// Only directories that could hold a file matching the negation are read
+		const cases: [negation: string, readsNodeModules: boolean][] = [
+			['!.worktrees/wt/src/a.js', false],
+			['!.work*/*/src/*.js', false],
+			['!**/a.js', true],
+		];
+
+		for (const [negation, readsNodeModules] of cases) {
+			const cwd = createExtension({ ...worktrees, '.vscodeignore': `.worktrees\n${negation}\n` });
+			const { files, readDirectories } = await listAndReadDirectories(cwd);
+
+			assert.deepStrictEqual(files, ['.worktrees/wt/src/a.js', 'package.json', 'src/a.js'], negation);
+			assert.strictEqual(readDirectories.includes('.worktrees/wt/node_modules'), readsNodeModules, negation);
+		}
+	});
+
+	it('should still read ignored directories reached through a followed symlink', async function () {
+		const cwd = createExtension({ '.vscodeignore': '.worktrees\n', '.worktrees/wt/sub/a.js': '' });
+
+		if (!createSymlink(path.join(cwd, '.worktrees', 'wt'), path.join(cwd, 'linked'), 'junction')) {
+			this.skip();
+		}
+
+		// The crawler reads `linked` through its real path inside `.worktrees`
+		assert.deepStrictEqual(await list(cwd, { followSymlinks: true }), ['linked/sub/a.js', 'package.json']);
+	});
+
+	it('should read the extension folder when a dependency root contains it', async function () {
+		const cwd = createExtension(
+			{ '.vscodeignore': '../**\n**\n!src/**\n', 'src/a.js': '', 'out/b.js': '' },
+			{ dirName: 'ext', manifest: { ...defaultManifest, name: 'ext' } }
+		);
+
+		// npm lists the root of an npm workspace, a parent of the extension folder, as a dependency root
+		const root = path.dirname(cwd);
+		fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['ext'] }));
+		fs.mkdirSync(path.join(root, 'node_modules'));
+
+		if (!createSymlink(cwd, path.join(root, 'node_modules', 'ext'), 'junction')) {
+			this.skip();
+		}
+
+		assert.deepStrictEqual(await list(cwd, { dependencies: true, useYarn: false }), ['package.json', 'src/a.js']);
 	});
 });
 

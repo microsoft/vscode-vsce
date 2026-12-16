@@ -7,7 +7,7 @@ import { ExtensionKind, ManifestPackage, UnverifiedManifest } from './manifest';
 import { ITranslations, patchNLS } from './nls';
 import * as util from './util';
 import { glob, type FileSystemAdapter } from 'tinyglobby';
-import { minimatch, MinimatchOptions } from 'minimatch';
+import { minimatch, Minimatch, MinimatchOptions } from 'minimatch';
 import { parse, type DefaultTreeAdapterTypes } from 'parse5';
 import { marked } from 'marked';
 import * as url from 'url';
@@ -1689,19 +1689,40 @@ const defaultIgnore = [
 ];
 
 /**
+ * The file system the crawler reads directories through.
+ *
  * `tinyglobby` skips symbolic links altogether when `followSymbolicLinks` is disabled, while
  * vsce treats them as regular files instead (see the `--follow-symlinks` option). Presenting
  * symbolic links to the crawler as regular files keeps them in the result without recursing
  * into symlinked directories.
+ *
+ * Directories that `excludesDirectory` returns true for, given their path relative to `cwd`, are
+ * hidden from the crawler so it doesn't read them at all.
  */
-const symlinksAsFilesFileSystem = {
-	readdir: (
-		dir: string,
-		options: { withFileTypes: true },
-		callback: (err: NodeJS.ErrnoException | null, entries: fs.Dirent[]) => void
-	) => fs.readdir(dir, options, (err, entries) => callback(err, err ? entries : entries.map(asFile))),
-	readdirSync: (dir: string, options: { withFileTypes: true }) => fs.readdirSync(dir, options).map(asFile),
-} as unknown as FileSystemAdapter;
+function createCrawlerFileSystem(cwd: string, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
+	const isIncluded = (entry: fs.Dirent, dir: string) => {
+		if (!entry.isDirectory()) {
+			return true;
+		}
+
+		const relativePath = path.relative(cwd, path.join(dir, entry.name)).replace(/\\/g, '/');
+
+		// Files below `cwd` or its parents (`''`, `..`, `../..`) aren't listed under that path, as `..`
+		// resolves away, so they can't be excluded by it. A dependency root can be a parent of `cwd`.
+		return /^(\.\.(\/\.\.)*)?$/.test(relativePath) || !excludesDirectory(relativePath);
+	};
+	const toEntries = (dir: string, entries: fs.Dirent[]) =>
+		entries.map(asFile).filter(entry => isIncluded(entry, dir));
+
+	return {
+		readdir: (
+			dir: string,
+			options: { withFileTypes: true },
+			callback: (err: NodeJS.ErrnoException | null, entries: fs.Dirent[]) => void
+		) => fs.readdir(dir, options, (err, entries) => callback(err, err ? entries : toEntries(dir, entries))),
+		readdirSync: (dir: string, options: { withFileTypes: true }) => toEntries(dir, fs.readdirSync(dir, options)),
+	} as unknown as FileSystemAdapter;
+}
 
 function asFile(entry: fs.Dirent): fs.Dirent {
 	if (!entry.isSymbolicLink()) {
@@ -1729,15 +1750,19 @@ async function collectAllFiles(
 	cwd: string,
 	dependencies: 'npm' | 'yarn' | 'none' | undefined,
 	dependencyEntryPoints?: string[],
-	followSymlinks: boolean = true
+	followSymlinks: boolean = true,
+	excludesDirectory: (relativePath: string) => boolean = () => false
 ): Promise<string[]> {
 	const deps = await getDependencies(cwd, dependencies, dependencyEntryPoints);
+	// Excluded directories are only skipped when symlinks aren't followed: the crawler reads a
+	// followed symlinked directory through its real path, not the path its files are listed under.
+	const fileSystem = followSymlinks ? undefined : createCrawlerFileSystem(cwd, excludesDirectory);
 	const promises = deps.map(dep =>
 		glob('**', {
 			cwd: dep,
 			onlyFiles: true,
 			followSymbolicLinks: followSymlinks,
-			fs: followSymlinks ? undefined : symlinksAsFilesFileSystem,
+			fs: fileSystem,
 			caseSensitiveMatch,
 			dot: true,
 			ignore: ['node_modules/**'],
@@ -1762,7 +1787,59 @@ function getDependenciesOption(options: IPackageOptions): 'npm' | 'yarn' | 'none
 	}
 }
 
-function collectFiles(
+interface IIgnoreRules {
+	/** Whether a file, given its path relative to the extension folder, is packaged. */
+	includes(file: string): boolean;
+	/**
+	 * Whether no file inside a directory, given its path relative to the extension folder, can be
+	 * packaged. False whenever that can't be told from the directory path alone.
+	 */
+	excludesDirectory(directory: string): boolean;
+}
+
+/**
+ * A file is packaged unless an `ignore` pattern matches it, or when a `negate` (`!`) pattern does.
+ */
+function createIgnoreRules(ignore: string[], negate: string[]): IIgnoreRules {
+	const negatePatterns = negate.map(i => i.substr(1));
+	const matchers = new Map<string, Minimatch>();
+	const getMatcher = (pattern: string) => {
+		let matcher = matchers.get(pattern);
+		if (!matcher) {
+			matcher = new Minimatch(pattern, minimatchOptions);
+			matchers.set(pattern, matcher);
+		}
+		return matcher;
+	};
+	const matches = (filePath: string, pattern: string, partial = false) => getMatcher(pattern).match(filePath, partial);
+	const compiles = (pattern: string) => {
+		try {
+			return !!getMatcher(pattern);
+		} catch {
+			return false;
+		}
+	};
+
+	// A pattern ending in `/**` matches every file inside a directory when it matches `directory/`
+	const directoryPatterns = ignore.filter(i => i === '**' || i.endsWith('/**'));
+	const canExcludeDirectories =
+		directoryPatterns.length > 0 &&
+		// minimatch reads a negation like `!!foo` as "anything but `foo`", which could match anywhere
+		!negatePatterns.some(n => n.startsWith('!')) &&
+		// When minimatch rejects a pattern, read every directory so that filtering the files fails as before
+		[...ignore, ...negatePatterns].every(compiles);
+
+	return {
+		includes: file => !ignore.some(i => matches(file, i)) || negatePatterns.some(n => matches(file, n)),
+		excludesDirectory: directory =>
+			canExcludeDirectories &&
+			directoryPatterns.some(i => matches(`${directory}/`, i)) &&
+			// A partial match means the negation could match a file inside the directory
+			!negatePatterns.some(n => matches(directory, n, true)),
+	};
+}
+
+async function collectFiles(
 	cwd: string,
 	dependencies: 'npm' | 'yarn' | 'none' | undefined,
 	dependencyEntryPoints?: string[],
@@ -1774,62 +1851,46 @@ function collectFiles(
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(files => {
-		files = files.filter(f => !/\r$/m.test(f));
-
-		return (
-			fs.promises
-				.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
-				.catch<string>(err =>
-					err.code !== 'ENOENT' ?
-						Promise.reject(err) :
-						ignoreFile ?
-							Promise.reject(err) :
-							// No .vscodeignore file exists
-							manifestFileIncludes ?
-								// include all files in manifestFileIncludes and ignore the rest
-								Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
-								// "files" property not used in package.json
-								Promise.resolve('')
-				)
-
-				// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
-				.then(rawIgnore =>
-					rawIgnore
-						.split(/[\n\r]/)
-						.map(s => s.trim())
-						.filter(s => !!s)
-						.filter(i => !/^\s*#/.test(i))
-				)
-
-				// Add '/**' to possible folder names
-				.then(ignore => [
-					...ignore,
-					...ignore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
-				])
-
-				// Combine with default ignore list
-				.then(ignore => [...defaultIgnore, ...ignore, ...notIgnored])
-
-				// Split into ignore and negate list
-				.then(ignore =>
-					ignore.reduce<[string[], string[]]>(
-						(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
-						[[], []]
-					)
-				)
-				.then(r => ({ ignore: r[0], negate: r[1] }))
-
-				// Filter out files
-				.then(({ ignore, negate }) =>
-					files.filter(
-						f =>
-							!ignore.some(i => minimatch(f, i, minimatchOptions)) ||
-							negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
-					)
-				)
+	const rawIgnore = await fs.promises
+		.readFile(ignoreFile ? ignoreFile : path.join(cwd, '.vscodeignore'), 'utf8')
+		.catch<string>(err =>
+			err.code !== 'ENOENT' ?
+				Promise.reject(err) :
+				ignoreFile ?
+					Promise.reject(err) :
+					// No .vscodeignore file exists
+					manifestFileIncludes ?
+						// include all files in manifestFileIncludes and ignore the rest
+						Promise.resolve(manifestFileIncludes.map(file => `!${file}`).concat(['**']).join('\n\r')) :
+						// "files" property not used in package.json
+						Promise.resolve('')
 		);
-	});
+
+	// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
+	const parsedIgnore = rawIgnore
+		.split(/[\n\r]/)
+		.map(s => s.trim())
+		.filter(s => !!s)
+		.filter(i => !/^\s*#/.test(i));
+
+	// Add '/**' to possible folder names
+	const expandedIgnore = [
+		...parsedIgnore,
+		...parsedIgnore.filter(i => !/(^|\/)[^/]*\*[^/]*$/.test(i)).map(i => (/\/$/.test(i) ? `${i}**` : `${i}/**`)),
+	];
+
+	// Combine with default ignore list and split into ignore and negate list
+	const [ignore, negate] = [...defaultIgnore, ...expandedIgnore, ...notIgnored].reduce<[string[], string[]]>(
+		(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
+		[[], []]
+	);
+
+	const rules = createIgnoreRules(ignore, negate);
+	const files = await collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks, directory =>
+		rules.excludesDirectory(directory)
+	);
+
+	return files.filter(f => !/\r$/m.test(f)).filter(f => rules.includes(f));
 }
 
 export function processFiles(processors: IProcessor[], files: IFile[]): Promise<IFile[]> {
