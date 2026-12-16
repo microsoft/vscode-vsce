@@ -42,14 +42,14 @@ function isDefaultLicenseFile(filePath: string): boolean {
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly contents: Buffer | string;
 }
 
 export interface ILocalFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly localPath: string;
 }
 
@@ -1769,23 +1769,31 @@ function asFile(entry: fs.Dirent): fs.Dirent {
  */
 const caseSensitiveMatch = process.platform !== 'win32' && process.platform !== 'darwin';
 
+interface ICollectedFile {
+	/** Path inside the extension folder of the package, using `/` separators. */
+	readonly path: string;
+	readonly localPath: string;
+}
+
 async function collectAllFiles(
 	cwd: string,
 	dependencies: 'npm' | 'yarn' | 'none' | undefined,
 	dependencyEntryPoints?: string[],
 	followSymlinks: boolean = true
-): Promise<string[]> {
-	const deps = await getDependencies(cwd, dependencies, dependencyEntryPoints);
-	const promises = deps.map(dep =>
+): Promise<ICollectedFile[]> {
+	const folders = await getDependencies(cwd, dependencies, dependencyEntryPoints);
+	const promises = folders.map(({ dir, prefix }) =>
 		glob('**', {
-			cwd: dep,
+			cwd: dir,
 			onlyFiles: true,
 			followSymbolicLinks: followSymlinks,
 			fs: followSymlinks ? undefined : symlinksAsFilesFileSystem,
 			caseSensitiveMatch,
 			dot: true,
 			ignore: ['node_modules/**'],
-		}).then(files => files.map(f => path.relative(cwd, path.join(dep, f))).map(f => f.replace(/\\/g, '/')))
+		}).then(files =>
+			files.map(f => ({ path: path.join(prefix, f).replace(/\\/g, '/'), localPath: path.join(dir, f) }))
+		)
 	);
 
 	return Promise.all(promises).then(util.flatten);
@@ -1814,12 +1822,12 @@ function collectFiles(
 	manifestFileIncludes?: string[],
 	readmePath?: string,
 	followSymlinks: boolean = false
-): Promise<string[]> {
+): Promise<ICollectedFile[]> {
 	readmePath = readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
 	return collectAllFiles(cwd, dependencies, dependencyEntryPoints, followSymlinks).then(async files => {
-		files = files.filter(f => !/\r$/m.test(f));
+		files = files.filter(f => !/\r$/m.test(f.path));
 		const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, ignoreFile, manifestFileIncludes);
 
 		return (
@@ -1852,13 +1860,13 @@ function collectFiles(
 				.then(({ ignore, negate }) =>
 					files.filter(
 						f =>
-							!ignore.some(i => minimatch(f, i, minimatchOptions)) ||
-							negate.some(i => minimatch(f, i.substr(1), minimatchOptions))
+							!ignore.some(i => minimatch(f.path, i, minimatchOptions)) ||
+							negate.some(i => minimatch(f.path, i.substr(1), minimatchOptions))
 					)
 				)
 
 				// Like npm, package the license file even when the "files" property doesn't list it
-				.then(included => (usesFilesProperty ? includeDefaultLicenseFile(cwd, files, included) : included))
+				.then(included => (usesFilesProperty ? includeDefaultLicenseFile(files, included) : included))
 
 				// Remove files matching the exclude patterns of the "files" property, except for mandatory files
 				.then(files => {
@@ -1869,8 +1877,8 @@ function collectFiles(
 					const excludes = [...filesExcludes, ...filesExcludes.flatMap(e => getFolderContentsPattern(e) ?? [])];
 					return files.filter(
 						f =>
-							!excludes.some(e => minimatch(f, e, minimatchOptions)) ||
-							notIgnored.some(n => minimatch(f, n.slice(1), minimatchOptions))
+							!excludes.some(e => minimatch(f.path, e, minimatchOptions)) ||
+							notIgnored.some(n => minimatch(f.path, n.slice(1), minimatchOptions))
 					);
 				})
 		);
@@ -1883,13 +1891,15 @@ function collectFiles(
  * reproducible. This keeps the license the extension uses, and LicenseProcessor renaming LICENSE to
  * LICENSE.txt can't clash with another added license file.
  */
-async function includeDefaultLicenseFile(cwd: string, allFiles: string[], included: string[]): Promise<string[]> {
-	if (included.some(isDefaultLicenseFile)) {
+async function includeDefaultLicenseFile(allFiles: ICollectedFile[], included: ICollectedFile[]): Promise<ICollectedFile[]> {
+	if (included.some(f => isDefaultLicenseFile(f.path))) {
 		return included;
 	}
 
-	for (const file of allFiles.filter(isDefaultLicenseFile).sort()) {
-		const stat = await fs.promises.stat(path.join(cwd, file)).catch(() => undefined);
+	const licenseFiles = allFiles.filter(f => isDefaultLicenseFile(f.path)).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+	for (const file of licenseFiles) {
+		const stat = await fs.promises.stat(file.localPath).catch(() => undefined);
 
 		if (stat?.isFile()) {
 			return [...included, file];
@@ -2010,8 +2020,12 @@ export function collect(manifest: ManifestPackage, options: IPackageOptions = {}
 	const ignoreFile = options.ignoreFile || undefined;
 	const processors = createDefaultProcessors(manifest, options);
 
-	return collectFiles(cwd, getDependenciesOption(options), packagedDependencies, ignoreFile, manifest.files, options.readmePath, options.followSymlinks).then(fileNames => {
-		const files = fileNames.map(f => ({ path: util.filePathToVsixPath(f), localPath: path.join(cwd, f) }));
+	return collectFiles(cwd, getDependenciesOption(options), packagedDependencies, ignoreFile, manifest.files, options.readmePath, options.followSymlinks).then(collectedFiles => {
+		const files = collectedFiles.map(f => {
+			// A dependency packaged in another place than it is read from, like one hoisted in an npm workspace
+			const packagedPath = path.join(cwd, f.path);
+			return { path: util.filePathToVsixPath(f.path), localPath: f.localPath, ...(packagedPath !== f.localPath && { originalPath: packagedPath }) };
+		});
 
 		return processFiles(processors, files);
 	});
@@ -2276,6 +2290,10 @@ export interface IListFilesOptions {
  * Lists the files included in the extension's package.
  */
 export async function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
+	return (await listCollectedFiles(options)).map(f => f.path);
+}
+
+async function listCollectedFiles(options: IListFilesOptions = {}): Promise<ICollectedFile[]> {
 	const cwd = options.cwd ?? process.cwd();
 	const manifest = options.manifest ?? await readManifest(cwd);
 
@@ -2299,7 +2317,7 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 	const manifest = await readManifest(cwd);
 	util.patchOptionsWithManifest(options, manifest);
 
-	const files = await listFiles({
+	const files = await listCollectedFiles({
 		cwd,
 		manifest,
 		useYarn: options.useYarn,
@@ -2313,11 +2331,11 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 	if (options.tree) {
 		const printableFileStructure = await util.generateFileStructureTree(
 			getDefaultPackageName(manifest, options),
-			files.map(f => ({ origin: path.join(cwd, f), tree: f }))
+			files.map(f => ({ origin: f.localPath, tree: f.path }))
 		);
 		console.log(printableFileStructure.join('\n'));
 	} else {
-		console.log(files.join('\n'));
+		console.log(files.map(f => f.path).join('\n'));
 	}
 }
 
