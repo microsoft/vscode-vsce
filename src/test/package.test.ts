@@ -22,6 +22,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as assert from 'assert';
 import { tmpdir } from 'os';
+import { stripVTControlCharacters } from 'util';
 import { spawnSync } from 'child_process';
 import { XMLManifest, parseXmlManifest, parseContentTypes } from '../xml';
 import { readVSIXPackage, readZip } from '../zip';
@@ -92,7 +93,7 @@ function createManifest(extra: Partial<ManifestPackage> = {}): ManifestPackage {
 }
 
 const PROCESS_ERROR_MESSAGE = 'PROCESS ERROR';
-async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<void> {
+async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, manifest: ManifestPackage, options: IPackageOptions, errorExpected: boolean, warningExpected: boolean): Promise<string[]> {
 	const originalLogWarn = log.warn;
 	const originalProcessExit = process.exit;
 	const warns: string[] = [];
@@ -130,6 +131,8 @@ async function testPrintAndValidatePackagedFiles(files: IFile[], cwd: string, ma
 	if (messages.length) {
 		throw new Error(messages.join('\n'));
 	}
+
+	return warns.map(message => stripVTControlCharacters(message));
 }
 
 async function rejectionExpected(fn: () => Promise<any>, errorMessage: string, expectedError?: RegExp): Promise<void> {
@@ -332,6 +335,30 @@ describe('collect', function () {
 			assert.deepStrictEqual([...result.entries.keys()], ['extension/license.md']);
 			assert.strictEqual(result.license, 'extension/LICENSE.md');
 		});
+	});
+
+	it('does not assume an extension with many JavaScript files is unbundled', async () => {
+		const cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-js-count-'));
+		try {
+			const manifest = createManifest({ main: './dist/extension.cjs', files: ['dist'] });
+			fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(manifest));
+			fs.mkdirSync(path.join(cwd, 'dist', 'runtime'), { recursive: true });
+			fs.writeFileSync(path.join(cwd, 'dist', 'extension.cjs'), 'exports.activate = () => {};');
+			for (let i = 0; i < 101; i++) {
+				fs.writeFileSync(path.join(cwd, 'dist', 'runtime', `${i}.js`), `globalThis.value = ${i};`);
+			}
+
+			const files = await collect(manifest, { cwd, dependencies: false });
+			const hundredJsFiles = files.filter(f => f.path !== 'extension/dist/runtime/100.js');
+			await testPrintAndValidatePackagedFiles(hundredJsFiles, cwd, manifest, {}, false, false);
+			const [warning] = await testPrintAndValidatePackagedFiles(files, cwd, manifest, {}, false, true);
+
+			assert.match(warning, new RegExp(`consists of ${files.length} files, out of which 101 are JavaScript files`));
+			assert.match(warning, /if your extension is not bundled yet, consider bundling it/);
+			assert.doesNotMatch(warning, /you should bundle your extension/);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 
 	it('manifest.files unused-files-patterns check 1', async () => {
