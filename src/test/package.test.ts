@@ -297,6 +297,120 @@ describe('collect', function () {
 		await testPrintAndValidatePackagedFiles(files, cwd, manifestCopy, {}, false, false);
 	});
 
+	it('manifest.files exclude patterns', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = {
+			...manifest,
+			files: [
+				// Excludes apply regardless of their position in the list
+				'!**/hello.txt',
+				'foo',
+				'foo2',
+				'foo3/bar3/hello.txt',
+				// Whitespace around exclude patterns is ignored
+				' !foo2/bar2/ignore.me ',
+				// Excluding a folder excludes its contents
+				'.vscode',
+				'!.vscode',
+				// Repeated "!" are stripped instead of turning into a minimatch negation
+				'*.log',
+				'!!logger.log',
+				'LICENSE',
+				// package.json and the readme are always included
+				'!README.md',
+				'!package.json',
+			],
+		};
+		const files = await collect(manifestCopy, { cwd });
+		const names = files.map(f => f.path).sort();
+
+		assert.deepStrictEqual(names, [
+			'[Content_Types].xml',
+			'extension.vsixmanifest',
+			'extension/LICENSE.txt',
+			'extension/foo2/bar2/include.me',
+			'extension/package.json',
+			'extension/readme.md',
+		]);
+	});
+
+	it('manifest.files exclude patterns keep a custom readme', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = { ...manifest, files: ['foo', 'foo2', '!foo', '!foo2'] };
+		const files = await collect(manifestCopy, { cwd, readmePath: 'foo/bar/hello.txt' });
+		const names = files.map(f => f.path).sort();
+
+		assert.deepStrictEqual(names, [
+			'[Content_Types].xml',
+			'extension.vsixmanifest',
+			'extension/package.json',
+			'extension/readme.md',
+		]);
+	});
+
+	it('manifest.files exclude patterns apply to dependencies', async () => {
+		const cwd = fixture('devDependencies');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = { ...manifest, files: ['node_modules', '!node_modules/real2', '!**/real_sub/dependency.js'] };
+		const files = await collect(manifestCopy, { cwd });
+		const names = files.map(f => f.path).sort();
+
+		assert.deepStrictEqual(names, [
+			'[Content_Types].xml',
+			'extension.vsixmanifest',
+			'extension/node_modules/real/dependency.js',
+			'extension/node_modules/real/node_modules/real_sub/package.json',
+			'extension/node_modules/real/package.json',
+			'extension/node_modules/real_sub/package.json',
+			'extension/package.json',
+		]);
+	});
+
+	it('manifest.files exclude patterns are ignored when a .vscodeignore exists', async () => {
+		const cwd = fixture('vscodeignore');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = { ...manifest, files: ['!**'] };
+		const files = await collect(manifestCopy, { cwd });
+		const names = files.map(f => f.path).sort();
+
+		assert.deepStrictEqual(names, [
+			'[Content_Types].xml',
+			'extension.vsixmanifest',
+			'extension/foo/bar/hello.txt',
+			'extension/package.json',
+		]);
+	});
+
+	it('manifest.files exclude patterns are not reported as unused', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = { ...manifest, files: [...manifest.files ?? [], '!**/*.md'] };
+		const files = await collect(manifestCopy, { cwd });
+
+		await testPrintAndValidatePackagedFiles(files, cwd, manifestCopy, {}, false, false);
+	});
+
+	it('manifest.files reports include patterns whose files are all excluded', async () => {
+		const cwd = fixture('manifestFiles');
+		const manifest = await readManifest(cwd);
+
+		const manifestCopy = { ...manifest, files: [...manifest.files ?? [], '!foo2'] };
+		const files = await collect(manifestCopy, { cwd });
+
+		await assert.rejects(printAndValidatePackagedFiles(files, cwd, manifestCopy, {}), (error: Error) => {
+			assert.match(error.message, /^ {2}- foo2\/bar2\/include\.me$/m);
+			assert.doesNotMatch(error.message, /!foo2/);
+			return true;
+		});
+	});
+
 	it('createVSIX rejects instead of exiting the process when validation fails', async () => {
 		const cwd = fixture('manifestFiles');
 
