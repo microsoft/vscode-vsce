@@ -15,7 +15,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            pnpm: 12.15.0
+          - os: windows-latest
+            pnpm: 11.28.8
+          - os: macos-latest
+            pnpm: 12.15.0
     
     steps:
       - name: Checkout code
@@ -30,9 +36,14 @@ jobs:
       
       - name: Install dependencies
         run: npm ci
-      
+
+      - name: Install pnpm
+        run: npm install --global pnpm@${{ matrix.pnpm }}
+
       - name: Run tests
         run: npm test
+        env:
+          VSCE_TEST_REQUIRE_PNPM: '1'
 
       - name: Install Linux credential-test prerequisites
         if: runner.os == 'Linux'

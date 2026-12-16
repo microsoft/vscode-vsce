@@ -17,13 +17,14 @@ interface PackageJson {
 interface PnpmListNode {
 	readonly path: string;
 	readonly version: string;
+	readonly from?: string;
+	readonly deduped?: boolean;
 	readonly dependencies?: Record<string, PnpmListNode>;
 	readonly optionalDependencies?: Record<string, PnpmListNode>;
 }
 
-interface InstalledPackage {
+export interface InstalledPackage {
 	readonly realPath: string;
-	readonly listed?: PnpmListNode;
 	readonly dependencies: Map<string, InstalledPackage>;
 	readonly missing: Set<string>;
 }
@@ -73,6 +74,26 @@ async function listProductionDependencies(cwd: string, workspace?: string): Prom
 	return project;
 }
 
+// pnpm expands a shared subtree once, possibly under an unselected entry point.
+// Hoisted copies can have different paths. Share only their dependency metadata,
+// never their installed directories: the same version can have different peers.
+function indexDependencies(project: PnpmListNode): Map<string, PnpmListNode> {
+	const expanded = new Map<string, PnpmListNode>();
+	const visit = (node: PnpmListNode) => {
+		if (!node.dependencies && !node.optionalDependencies) {
+			return;
+		}
+		expanded.set(node.path, node);
+		if (node.from && !node.version.startsWith('link:')) {
+			expanded.set(`${node.from}@${node.version}`, node);
+		}
+		Object.values(node.dependencies ?? {}).forEach(visit);
+		Object.values(node.optionalDependencies ?? {}).forEach(visit);
+	};
+	visit(project);
+	return expanded;
+}
+
 // A missing direct dependency can be an intentional removal (`overrides: { foo: '-' }`)
 // or a stale install. Only consult the lockfile when pnpm and a local manifest disagree.
 async function removalSelectors(cwd: string): Promise<string[]> {
@@ -103,23 +124,37 @@ function matchesRemoval(selector: string, parent: PackageJson, name: string, spe
 	return range === spec || (semver.validRange(range) !== null && semver.validRange(spec) !== null && semver.intersects(range, spec));
 }
 
-// Read each installed package once, including when several paths reach it or there is a cycle.
+// pnpm 11 can describe multiple virtual packages that resolve to one hoisted
+// directory. Visit each distinct expansion there, but place the directory once.
 async function getInstalledGraph(cwd: string, lockfileDir: string, project?: PnpmListNode, entryPoints?: string[]): Promise<InstalledPackage[]> {
-	const installed = new Map<string, InstalledPackage>();
+	const installed = new Map<string, InstalledPackage & { listings: Set<PnpmListNode> }>();
+	const pending: { pkg: InstalledPackage; listed?: PnpmListNode }[] = [];
+	const expanded = project && indexDependencies(project);
 	const get = (realPath: string, listed?: PnpmListNode) => {
+		if (listed && expanded && !listed.dependencies && !listed.optionalDependencies) {
+			listed = expanded.get(listed.path) ?? listed;
+			if (listed.deduped) {
+				listed = expanded.get(`${listed.from}@${listed.version}`);
+			}
+		}
 		let pkg = installed.get(realPath);
 		if (!pkg) {
-			pkg = { realPath, listed, dependencies: new Map(), missing: new Set() };
+			pkg = { realPath, dependencies: new Map(), missing: new Set(), listings: new Set() };
 			installed.set(realPath, pkg);
+		} else if (!listed || (!listed.dependencies && !listed.optionalDependencies) || pkg.listings.has(listed)) {
+			return pkg;
 		}
+		if (listed) {
+			pkg.listings.add(listed);
+		}
+		pending.push({ pkg, listed });
 		return pkg;
 	};
 
 	const root = get(cwd, project);
 	let removals: string[] | undefined;
-	for (const pkg of installed.values()) {
+	for (const { pkg, listed } of pending) {
 		const manifest: PackageJson = JSON.parse(await fs.readFile(path.join(pkg.realPath, 'package.json'), 'utf8'));
-		const { listed } = pkg;
 		// Older pnpm releases don't expand workspace links. Check the extension's
 		// own manifest too, so a missing install can't produce an incomplete VSIX.
 		const useManifest = pkg === root || !listed || listed.version.startsWith('link:');
@@ -266,6 +301,12 @@ export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): 
 	// Linked-only workspaces and copied installations may have no pnpm metadata.
 	const project = hasMetadata ? await listProductionDependencies(realPath, workspace) : undefined;
 	const graph = await getInstalledGraph(realPath, workspace ?? realPath, project, entryPoints);
+	return layoutPnpmPackages(graph, cwd).map(({ source, packagedPath }) => ({
+		realPath: source.realPath, packagedPath, ignore: getIgnores(source.realPath, stores),
+	}));
+}
+
+export function layoutPnpmPackages(graph: InstalledPackage[], cwd: string): Package[] {
 	const local = getLocalPackages(graph);
 	const root: Package = { source: graph[0], packagedPath: cwd, children: new Map() };
 	const packages = [root];
@@ -290,7 +331,5 @@ export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): 
 			packages.push(child);
 		}
 	}
-	return packages.map(({ source, packagedPath }) => ({
-		realPath: source.realPath, packagedPath, ignore: getIgnores(source.realPath, stores),
-	}));
+	return packages;
 }

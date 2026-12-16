@@ -88,7 +88,8 @@ export async function getPackageManager(
 			return 'yarn';
 		}
 	}
-	if (options.usePnpm === false || manifest.packageManager || await exists(path.join(cwd, 'package-lock.json'))) {
+	if (options.usePnpm === false || manifest.packageManager ||
+		await exists(path.join(cwd, 'package-lock.json')) || await exists(path.join(cwd, 'npm-shrinkwrap.json'))) {
 		return 'npm';
 	}
 	return await isPnpmProject(cwd) ? 'pnpm' : 'npm';

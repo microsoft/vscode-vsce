@@ -146,4 +146,4 @@ Tests can be executed with:
 $ npm test
 ```
 
-> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests.
+> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. Install [pnpm](https://pnpm.io/installation) to also run the offline installation tests. CI sets `VSCE_TEST_REQUIRE_PNPM=1` to require them.
