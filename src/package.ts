@@ -2155,14 +2155,9 @@ export async function listFiles(options: IListFilesOptions = {}): Promise<string
 	return await collectFiles(cwd, getDependenciesOption(options), options.packagedDependencies, options.ignoreFile, manifest.files, options.readmePath, options.followSymlinks);
 }
 
-interface ILSOptions {
+// Same option names as `vsce package`, so the `vsce` options in package.json apply to both
+interface ILSOptions extends Pick<IPackageOptions, 'useYarn' | 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'> {
 	readonly tree?: boolean;
-	readonly useYarn?: boolean;
-	readonly packagedDependencies?: string[];
-	readonly ignoreFile?: string;
-	readonly dependencies?: boolean;
-	readonly readmePath?: string;
-	readonly followSymlinks?: boolean;
 }
 
 /**
@@ -2171,8 +2166,18 @@ interface ILSOptions {
 export async function ls(options: ILSOptions = {}): Promise<void> {
 	const cwd = process.cwd();
 	const manifest = await readManifest(cwd);
+	util.patchOptionsWithManifest(options, manifest);
 
-	const files = await listFiles({ ...options, cwd, manifest });
+	const files = await listFiles({
+		cwd,
+		manifest,
+		useYarn: options.useYarn,
+		packagedDependencies: options.dependencyEntryPoints,
+		ignoreFile: options.ignoreFile,
+		dependencies: options.dependencies,
+		readmePath: options.readmePath,
+		followSymlinks: options.followSymlinks,
+	});
 
 	if (options.tree) {
 		const printableFileStructure = await util.generateFileStructureTree(
