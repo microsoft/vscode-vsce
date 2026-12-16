@@ -3471,6 +3471,8 @@ describe('@vscode/vsce-sign loading', function () {
 				await attempt('signPackage', () => sign.signPackage(vsix, vsix));
 				await attempt('createVSIX with signTool', () => api.createVSIX({ ...bump, signTool: vsix, packagePath: signedVsix }));
 				await attempt('publish with signTool', () => api.publish({ ...bump, signTool: vsix, pat: 'fake-pat' }));
+				// Without an early check, the first package would be uploaded (and fail to reach the Marketplace) before the second is signed.
+				await attempt('publishVSIX with a package left to sign', () => api.publishVSIX([vsix, vsix], { sigzipPath: [vsix], signTool: vsix, pat: 'fake-pat' }));
 
 				const manifestFile = cwd + '/package.json';
 				fs.writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifestFile, 'utf-8')), vsce: { signTool: vsix } }));

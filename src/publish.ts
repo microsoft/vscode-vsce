@@ -123,6 +123,11 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 			}
 		}
 
+		if (options.signTool && options.packagePath.some((_, index) => !options.sigzipPath?.[index])) {
+			// Fail before uploading any package if one of them needs signing and signing can't work.
+			loadVsceSign();
+		}
+
 		for (let index = 0; index < options.packagePath.length; index++) {
 			const packagePath = options.packagePath[index];
 			const vsix = await readVSIXPackage(packagePath);
