@@ -470,7 +470,7 @@ describe('publishToGallery against a fake Marketplace', function () {
 			it(`fails at once on a permanent error (${status})`, async () => {
 				marketplace.uploadBehaviors.push(status);
 
-				await assert.rejects(publish(), new RegExp(STATUS_MESSAGES[status].replace(/[()]/g, '\\$&')));
+				await assert.rejects(publish(), (err: Error) => err.message.includes(STATUS_MESSAGES[status]));
 
 				assert.strictEqual(marketplace.uploads.length, 1);
 				assert.ok(!logs.messages.some(m => m.startsWith('warn:')));
