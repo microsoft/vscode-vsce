@@ -2,20 +2,11 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PackageManager } from '../api';
+import { listFileEntries as listPackageFiles, PackageManager } from '../api';
 import { listFileEntries, pack, prepublish } from '../package';
 import { patchOptionsWithManifest } from '../util';
 import { detectPnpm } from '../npm';
-import { findExecutable, getPnpmCommand, getPnpmDependencyPaths, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../pnpm';
-
-interface TestDependency {
-	name?: string;
-	from?: string;
-	version?: string;
-	path: string;
-	deduped?: boolean;
-	dependencies?: Record<string, TestDependency>;
-}
+import { findExecutable, getPnpmCommand, getPnpmDependencyPaths, PnpmDependency as TestDependency, pnpmListArgs, quoteWindowsShellArgument, runCommand, toSpawnCommand } from '../pnpm';
 
 describe('pnpm dependencies', () => {
 	const root = (dependencies: Record<string, TestDependency>): TestDependency => ({
@@ -144,6 +135,16 @@ describe('pnpm dependencies', () => {
 			'node_modules/a <- /store/a@1',
 			'node_modules/b <- /store/b@1',
 			'node_modules/c <- /store/c@1',
+		]);
+	});
+
+	it('expands a shared graph node only once even when it links back to itself', () => {
+		const a = dep('a@1');
+		a.dependencies = { a, b: dep('b@1') };
+		assert.deepStrictEqual(paths(getPnpmDependencyPaths([root({ a })], undefined, noWarnings)), [
+			'. <- /extension',
+			'node_modules/a <- /store/a@1',
+			'node_modules/b <- /store/b@1',
 		]);
 	});
 
@@ -742,6 +743,7 @@ describe('pnpm packaging', function () {
 					version: '1.0.0',
 					engines: { vscode: '*' },
 					dependencies: { a: 'workspace:*', b: 'workspace:*' },
+					optionalDependencies: { optional: 'workspace:*' },
 					files: ['index.js', 'node_modules/**', '!node_modules/a/dist/skip.js'],
 				},
 				'ext/index.js': '',
@@ -749,6 +751,7 @@ describe('pnpm packaging', function () {
 				'a/dist/keep.js': 'module.exports = 42;',
 				'a/dist/skip.js': '',
 				...member('b', ['shared']),
+				...member('optional', []),
 				...member('shared', ['a']),
 			});
 
@@ -770,6 +773,8 @@ describe('pnpm packaging', function () {
 				'node_modules/a/package.json <- a/package.json',
 				'node_modules/b/index.js <- b/index.js',
 				'node_modules/b/package.json <- b/package.json',
+				'node_modules/optional/index.js <- optional/index.js',
+				'node_modules/optional/package.json <- optional/package.json',
 				'node_modules/shared/index.js <- shared/index.js',
 				'node_modules/shared/package.json <- shared/package.json',
 				'package.json <- ext/package.json',
@@ -777,6 +782,10 @@ describe('pnpm packaging', function () {
 
 			assert.deepStrictEqual(describe(await listFileEntries({ cwd, usePnpm: true })), expected);
 			assert.deepStrictEqual(describe(await listFileEntries({ cwd })), expected, 'detects pnpm from the workspace root');
+			const selected = await listPackageFiles({ cwd, packageManager: PackageManager.Pnpm, packagedDependencies: ['optional'] });
+			assert.deepStrictEqual(selected.map(file => file.path).sort(), [
+				'index.js', 'node_modules/optional/index.js', 'node_modules/optional/package.json', 'package.json',
+			]);
 
 			const { files } = await pack({ cwd, usePnpm: true, packagePath: path.join(root, 'ext.vsix'), skipLicense: true, allowMissingRepository: true });
 			assert.ok(files.some(file => file.path === 'extension/node_modules/a/dist/keep.js'));

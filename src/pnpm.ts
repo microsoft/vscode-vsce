@@ -16,6 +16,7 @@ export interface PnpmDependency {
 	path: string;
 	deduped?: boolean;
 	dependencies?: Record<string, PnpmDependency>;
+	optionalDependencies?: Record<string, PnpmDependency>;
 }
 
 interface PnpmPackage {
@@ -84,11 +85,16 @@ export function getPnpmDependencyPaths(
 
 	// Merge every occurrence of a package, so deduped and cycle-closing entries get their dependencies.
 	const packages = new Map<string, PnpmPackage>();
+	const visitedNodes = new Set<PnpmDependency>();
 	const getId = (name: string, dependency: PnpmDependency) =>
 		dependency.path === root.path ? rootPackageId : getPnpmPackageId(name, dependency);
 	// Sorted, because pnpm 11 doesn't sort dependencies and a package can be in several folders.
 	const collect = (dependency: PnpmDependency, pnpmPackage: PnpmPackage) => {
-		const children = Object.entries(dependency.dependencies ?? {}).sort(([a], [b]) => compareNames(a, b));
+		if (visitedNodes.has(dependency)) {
+			return;
+		}
+		visitedNodes.add(dependency);
+		const children = Object.entries({ ...dependency.dependencies, ...dependency.optionalDependencies }).sort(([a], [b]) => compareNames(a, b));
 		for (const [childName, child] of children) {
 			// pnpm also lists optional dependencies it didn't install, such as binaries for other platforms.
 			if (!isInstalled(child)) {
