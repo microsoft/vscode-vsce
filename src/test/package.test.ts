@@ -306,6 +306,43 @@ describe('collect', function () {
 			});
 	});
 
+	it('should package production dependencies of linked npm packages', async () => {
+		const root = path.join(testDir, 'linkedDependency');
+		fs.cpSync(fixture('linkedDependency'), root, { recursive: true });
+
+		// The extension links `lib`, which links `lib-peer`, which links back to `lib`
+		for (const [link, target] of [
+			['extension/node_modules/lib', 'lib'],
+			['lib/node_modules/lib-peer', 'lib-peer'],
+			['lib-peer/node_modules/lib', 'lib'],
+		]) {
+			fs.mkdirSync(path.dirname(path.join(root, link)), { recursive: true });
+			fs.symlinkSync(path.join(root, target), path.join(root, link), 'junction');
+		}
+
+		const cwd = path.join(root, 'extension');
+		const manifest = await readManifest(cwd);
+
+		for (const followSymlinks of [false, true]) {
+			const files = (await collect(manifest, { cwd, followSymlinks })).map(f => f.path);
+
+			assert.ok(!files.some(f => f.includes('../')), files.join('\n'));
+			// `dev` and `dev-child` are only used by the devDependencies of `lib`. npm lists `regular-dev` as an
+			// extraneous package of `regular`, which isn't linked, so it is packaged as before.
+			assert.deepStrictEqual(files.filter(f => f.startsWith('extension/node_modules/')).sort(), [
+				'extension/node_modules/lib/node_modules/dev-needed-child/package.json',
+				'extension/node_modules/lib/node_modules/dev-needed/package.json',
+				'extension/node_modules/lib/node_modules/lib-dep-child/package.json',
+				'extension/node_modules/lib/node_modules/lib-dep/package.json',
+				'extension/node_modules/lib/node_modules/lib-peer/package.json',
+				'extension/node_modules/lib/node_modules/uses-dev/package.json',
+				'extension/node_modules/lib/package.json',
+				'extension/node_modules/regular/node_modules/regular-dev/package.json',
+				'extension/node_modules/regular/package.json',
+			]);
+		}
+	});
+
 	it('should ignore **/.vsixmanifest', () => {
 		const cwd = fixture('vsixmanifest');
 

@@ -1,0 +1,10 @@
+{
+	"name": "linked-dependency",
+	"publisher": "joaomoreno",
+	"version": "1.0.0",
+	"engines": { "vscode": "*" },
+	"dependencies": {
+		"lib": "file:../lib",
+		"regular": "*"
+	}
+}
