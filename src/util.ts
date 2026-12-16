@@ -12,7 +12,8 @@ import { CIProviderRequestHandler, isGitHubActions } from './ciProvider';
 const __read = promisify<_read.Options, string>(_read);
 export function read(prompt: string, options: _read.Options = {}): Promise<string> {
 	if (process.env['VSCE_TESTS'] || !process.stdout.isTTY) {
-		return Promise.resolve('y');
+		// Auto-confirm yes/no questions, but never invent an answer for a secret.
+		return Promise.resolve(options.silent ? '' : 'y');
 	}
 
 	return __read({ prompt, ...options });
