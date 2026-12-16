@@ -5,7 +5,9 @@ import {
 	validateVersion,
 	validateEngineCompatibility,
 	validateVSCodeTypesCompatibility,
+	validateInstalledVSCodeTypesCompatibility,
 } from '../validation';
+import { log } from '../util';
 
 describe('validatePublisher', () => {
 	it('should throw with empty', () => {
@@ -134,4 +136,61 @@ describe('validateVSCodeTypesCompatibility', () => {
 		assert.throws(() => validateVSCodeTypesCompatibility('1.5', '1.30.0'));
 		assert.throws(() => validateVSCodeTypesCompatibility('1.5', '1.30'));
 	});
+});
+
+describe('validateInstalledVSCodeTypesCompatibility', () => {
+	const originalWarn = log.warn;
+	let warnings: string[];
+
+	beforeEach(() => {
+		warnings = [];
+		log.warn = message => warnings.push(String(message));
+	});
+
+	afterEach(() => {
+		log.warn = originalWarn;
+	});
+
+	it('should warn when the installed version is newer than engines.vscode', () => {
+		validateInstalledVSCodeTypesCompatibility('^1.84.0', '1.94.0');
+
+		assert.deepStrictEqual(warnings, [
+			'Installed @types/vscode 1.94.0 is newer than engines.vscode ^1.84.0, so your extension may use APIs that are not available in VS Code 1.84.0. Pin @types/vscode to "~1.84.0" or upgrade engines.vscode.',
+		]);
+	});
+
+	for (const [engine, installed, minVersion, pin] of [
+		['^1.84.0', '1.85.0', '1.84.0', '~1.84.0'],
+		['>=1.84.0', '1.85.0', '1.84.0', '~1.84.0'],
+		['1.84.0', '1.85.0', '1.84.0', '~1.84.0'],
+		['1.84.x', '1.85.0', '1.84.0', '~1.84.0'],
+		['^1.84.0-insider', '1.85.0', '1.84.0-insider', '~1.84.0'],
+		['^1.84.0-next', '1.85.0', '1.84.0-next', '~1.84.0'],
+		['^1.84.0', '2.0.0', '1.84.0', '~1.84.0'],
+	]) {
+		it(`should warn for engines.vscode ${engine} and installed ${installed}`, () => {
+			validateInstalledVSCodeTypesCompatibility(engine, installed);
+
+			assert.strictEqual(warnings.length, 1);
+			assert.ok(warnings[0].includes(`not available in VS Code ${minVersion}.`), warnings[0]);
+			assert.ok(warnings[0].includes(`"${pin}"`), warnings[0]);
+		});
+	}
+
+	for (const [engine, installed] of [
+		['*', '1.94.0'],
+		['^1.84.0', '1.84.0'],
+		['^1.84.0', '1.84.5'],
+		['^1.84.0', '1.80.0'],
+		['^1.84.0', '1.84.0-beta.1'],
+		['>=1.84.0', '1.84.2'],
+		['^1.84.0', 'not-a-version'],
+		['^1.84.0', ''],
+	]) {
+		it(`should not warn for engines.vscode ${engine} and installed ${JSON.stringify(installed)}`, () => {
+			validateInstalledVSCodeTypesCompatibility(engine, installed);
+
+			assert.deepStrictEqual(warnings, []);
+		});
+	}
 });

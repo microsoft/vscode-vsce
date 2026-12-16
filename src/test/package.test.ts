@@ -742,6 +742,109 @@ describe('collect', function () {
 	});
 });
 
+describe('pack installed @types/vscode', function () {
+	this.timeout(60000);
+
+	const originalWarn = log.warn;
+	let root: string;
+	let warnings: string[];
+
+	beforeEach(() => {
+		root = fs.mkdtempSync(path.join(tmpdir(), 'vsce-types-'));
+		warnings = [];
+		log.warn = message => warnings.push(String(message));
+	});
+
+	afterEach(() => {
+		log.warn = originalWarn;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	function createExtension(cwd: string, engine: string, devDependencies: Record<string, string>): void {
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+			name: 'demo',
+			publisher: 'demo',
+			version: '0.0.1',
+			license: 'MIT',
+			repository: 'https://github.com/microsoft/vscode-vsce',
+			engines: { vscode: engine },
+			devDependencies,
+		}));
+		fs.writeFileSync(path.join(cwd, 'README.md'), '# demo');
+		fs.writeFileSync(path.join(cwd, 'LICENSE'), 'MIT');
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), 'node_modules/**');
+	}
+
+	function installTypes(dir: string, version: string): void {
+		const typesDir = path.join(dir, 'node_modules', '@types', 'vscode');
+		fs.mkdirSync(typesDir, { recursive: true });
+		fs.writeFileSync(path.join(typesDir, 'package.json'), JSON.stringify({ name: '@types/vscode', version }));
+	}
+
+	async function packAndGetTypesWarnings(cwd: string): Promise<string[]> {
+		await pack({ cwd, dependencies: false, packagePath: path.join(root, 'out.vsix') });
+		assert.ok(fs.existsSync(path.join(root, 'out.vsix')), 'Expected the extension to be packaged');
+		return warnings.filter(w => w.includes('@types/vscode'));
+	}
+
+	it('should warn when the installed version is newer than engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		const typesWarnings = await packAndGetTypesWarnings(root);
+
+		assert.strictEqual(typesWarnings.length, 1);
+		assert.match(typesWarnings[0], /Installed @types\/vscode 1\.94\.0 is newer than engines\.vscode \^1\.84\.0/);
+	});
+
+	it('should warn when a newer version is hoisted to a parent folder', async () => {
+		const cwd = path.join(root, 'packages', 'extension');
+		createExtension(cwd, '^1.84.0', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		assert.strictEqual((await packAndGetTypesWarnings(cwd)).length, 1);
+	});
+
+	it('should not warn when the installed version matches engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '~1.84.0' });
+		installTypes(root, '1.84.5');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when @types/vscode is not installed', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.84.0' });
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when engines.vscode is *', async () => {
+		createExtension(root, '*', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when @types/vscode is not declared', async () => {
+		createExtension(root, '^1.84.0', {});
+		installTypes(root, '1.94.0');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should still fail when the declared version is newer than engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.94.0' });
+		installTypes(root, '1.94.0');
+
+		await assert.rejects(
+			pack({ cwd: root, dependencies: false, packagePath: path.join(root, 'out.vsix') }),
+			/@types\/vscode \^1\.94\.0 greater than engines\.vscode \^1\.84\.0/
+		);
+		assert.deepStrictEqual(warnings.filter(w => w.includes('@types/vscode')), []);
+	});
+});
+
 describe('readManifest', () => {
 	it('should patch NLS', async function () {
 		const cwd = fixture('nls');

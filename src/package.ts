@@ -20,10 +20,11 @@ import {
 	validateVersion,
 	validateEngineCompatibility,
 	validateVSCodeTypesCompatibility,
+	validateInstalledVSCodeTypesCompatibility,
 	validatePublisher,
 	validateExtensionDependencies,
 } from './validation';
-import { detectYarn, getDependencies } from './npm';
+import { detectYarn, getDependencies, getInstalledPackageVersion } from './npm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
@@ -2106,9 +2107,21 @@ async function getPackagePath(cwd: string, manifest: ManifestPackage, options: I
 	}
 }
 
+function validateInstalledVSCodeTypes(cwd: string, manifest: ManifestPackage): void {
+	if (!manifest.devDependencies?.['@types/vscode']) {
+		return;
+	}
+
+	const installedVersion = getInstalledPackageVersion(cwd, '@types/vscode');
+	if (installedVersion) {
+		validateInstalledVSCodeTypesCompatibility(manifest.engines.vscode, installedVersion);
+	}
+}
+
 export async function pack(options: IPackageOptions = {}): Promise<IPackageResult> {
 	const cwd = options.cwd || process.cwd();
 	const manifest = await readManifest(cwd);
+	validateInstalledVSCodeTypes(cwd, manifest);
 	const files = await collect(manifest, options);
 
 	await printAndValidatePackagedFiles(files, cwd, manifest, options);
