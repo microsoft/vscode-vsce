@@ -24,7 +24,8 @@ import {
 	validatePublisher,
 	validateExtensionDependencies,
 } from './validation';
-import { DependencyPath, getDependencies, getInstalledPackageVersion, getPackageManager } from './npm';
+import { getDependencies, getInstalledPackageVersion } from './npm';
+import { getPackageManager, IDependencyFolder, PackageManagerOptions } from './packageManager';
 import { runPnpm } from './pnpm';
 import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
@@ -44,14 +45,14 @@ function isDefaultLicenseFile(filePath: string): boolean {
 export interface IInMemoryFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly contents: Buffer | string;
 }
 
 export interface ILocalFile {
 	path: string;
 	mode?: number;
-	originalPath?: string; // used to track the original path of a file that was renamed
+	originalPath?: string; // used to track the original path of a file that was renamed, or the extension path of a dependency read from elsewhere
 	readonly localPath: string;
 }
 
@@ -160,7 +161,7 @@ export interface IPackageOptions {
 	 */
 	readonly useYarn?: boolean;
 	/**
-	 * Should use pnpm instead of npm.
+	 * Use pnpm for scripts and production dependencies.
 	 */
 	readonly usePnpm?: boolean;
 	readonly dependencyEntryPoints?: string[];
@@ -383,7 +384,7 @@ function isHostTrusted(url: url.URL): boolean {
 	return (url.host && TrustedSVGSources.indexOf(url.host.toLowerCase()) > -1) || isGitHubBadge(url.href);
 }
 
-export interface IVersionBumpOptions {
+export interface IVersionBumpOptions extends PackageManagerOptions {
 	readonly cwd?: string;
 	readonly version?: string;
 	readonly commitMessage?: string;
@@ -425,7 +426,7 @@ export async function versionBump(options: IVersionBumpOptions): Promise<void> {
 	}
 
 
-	// call `npm version` to do our dirty work
+	const tool = await getPackageManager(cwd, manifest, options, false) === 'pnpm' ? 'pnpm' : 'npm';
 	const args = ['version', options.version];
 
 	const isWindows = process.platform === 'win32';
@@ -439,7 +440,7 @@ export async function versionBump(options: IVersionBumpOptions): Promise<void> {
 		args.push('--no-git-tag-version');
 	}
 
-	const { stdout, stderr } = await promisify(cp.execFile)(isWindows ? 'npm.cmd' : 'npm', args, { cwd, shell: isWindows /* https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 */ });
+	const { stdout, stderr } = await promisify(cp.execFile)(isWindows && tool === 'npm' ? 'npm.cmd' : tool, args, { cwd, shell: isWindows /* https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 */ });
 	if (!process.env['VSCE_TESTS']) {
 		process.stdout.write(stdout);
 		process.stderr.write(stderr);
@@ -1706,9 +1707,16 @@ export async function toContentTypes(files: IFile[]): Promise<string> {
 const defaultIgnore = [
 	'.vscodeignore',
 	'package-lock.json',
-	'pnpm-lock.yaml',
-	'pnpm-workspace.yaml',
 	'npm-debug.log',
+	'pnpm-lock.yaml',
+	'pnpm-lock.*.yaml',
+	'pnpm-workspace.yaml',
+	'pnpm-debug.log',
+	'.pnpm-debug.log',
+	'.pnpmfile.cjs',
+	'.pnpmfile.mjs',
+	'.pnpm/**',
+	'.pnpm-store/**',
 	'yarn.lock',
 	'yarn-error.log',
 	'npm-shrinkwrap.json',
@@ -1748,16 +1756,16 @@ const defaultIgnore = [
  * symbolic links to the crawler as regular files keeps them in the result without recursing
  * into symlinked directories.
  *
- * Directories that `excludesDirectory` returns true for, given their path in the package, are
+ * Directories that `excludesDirectory` returns true for, given their path relative to `cwd`, are
  * hidden from the crawler so it doesn't read them at all.
  */
-function createCrawlerFileSystem(cwd: string, dep: DependencyPath, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
+function createCrawlerFileSystem(cwd: string, excludesDirectory: (relativePath: string) => boolean): FileSystemAdapter {
 	const isIncluded = (entry: fs.Dirent, dir: string) => {
 		if (!entry.isDirectory()) {
 			return true;
 		}
 
-		const relativePath = pathInPackage(cwd, dep, path.relative(dep.localPath, path.join(dir, entry.name)));
+		const relativePath = path.relative(cwd, path.join(dir, entry.name)).replace(/\\/g, '/');
 
 		// Files below `cwd` or its parents (`''`, `..`, `../..`) aren't listed under that path, as `..`
 		// resolves away, so they can't be excluded by it. A dependency root can be a parent of `cwd`.
@@ -1798,52 +1806,43 @@ function asFile(entry: fs.Dirent): fs.Dirent {
  */
 const caseSensitiveMatch = process.platform !== 'win32' && process.platform !== 'darwin';
 
-function pathInPackage(cwd: string, dep: DependencyPath, file: string): string {
-	// npm can list a parent of cwd. Resolve the file before making it relative, so ../ext/src is src.
-	return util.normalize(path.relative(cwd, path.join(cwd, dep.path, file)));
-}
-
 /**
  * A file included in the extension's package.
  * @public
  */
 export interface IListFile {
-	/**
-	 * The path of the file in the package, relative to the extension root and with `/` separators.
-	 * Dependencies are always under `node_modules/`, in the folder Node.js resolves them from.
-	 */
+	/** Path inside the extension folder of the package, using `/` separators. */
 	readonly path: string;
-
-	/**
-	 * The path of the file on disk. With pnpm this can be outside the extension folder, for example
-	 * in the workspace root's `node_modules` folder or in another workspace package.
-	 */
+	/** File on disk, which may be outside the extension folder for workspace dependencies. */
 	readonly localPath: string;
 }
 
-type FileOptions = Pick<IPackageOptions, 'useYarn' | 'usePnpm' | 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'>;
+async function collectAllFiles(
+	folders: IDependencyFolder[],
+	followSymlinks: boolean,
+	excludesDirectory: (relativePath: string) => boolean
+): Promise<IListFile[]> {
+	const promises = folders.map(({ dir, prefix, ignore }) => {
+		const packagedPrefix = prefix.replace(/\\/g, '/');
+		// Excluded directories are only skipped when symlinks aren't followed: the crawler reads a
+		// followed symlinked directory through its real path, not the path its files are listed under.
+		// Directories are matched at their path in the package, like the files in them.
+		const fileSystem = followSymlinks
+			? undefined
+			: createCrawlerFileSystem(dir, relativePath => excludesDirectory(path.posix.join(packagedPrefix, relativePath)));
 
-async function collectAllFiles(cwd: string, options: FileOptions, excludesDirectory: (directory: string) => boolean): Promise<IListFile[]> {
-	const deps = await getDependencies(cwd, options);
-	const { followSymlinks = false } = options;
-	// Excluded directories are only skipped when symlinks aren't followed: the crawler reads a
-	// followed symlinked directory through its real path, not the path its files are listed under.
-	const promises = deps.map(dep =>
-		glob('**', {
-			cwd: dep.localPath,
+		return glob('**', {
+			cwd: dir,
 			onlyFiles: true,
 			followSymbolicLinks: followSymlinks,
-			fs: followSymlinks ? undefined : createCrawlerFileSystem(cwd, dep, excludesDirectory),
+			fs: fileSystem,
 			caseSensitiveMatch,
 			dot: true,
-			ignore: ['node_modules/**'],
+			ignore: ignore ?? ['node_modules/**'],
 		}).then(files =>
-			files.map(file => ({
-				path: pathInPackage(cwd, dep, file),
-				localPath: path.join(dep.localPath, file),
-			}))
-		)
-	);
+			files.map(f => ({ path: path.join(prefix, f).replace(/\\/g, '/'), localPath: path.join(dir, f) }))
+		);
+	});
 
 	return Promise.all(promises).then(util.flatten);
 }
@@ -1900,11 +1899,16 @@ function createIgnoreRules(ignore: string[], negate: string[]): IIgnoreRules {
 	};
 }
 
-async function collectFiles(cwd: string, manifest: ManifestPackage, options: FileOptions): Promise<IListFile[]> {
+async function collectFiles(
+	cwd: string,
+	manifest: ManifestPackage,
+	options: IListFilesOptions
+): Promise<IListFile[]> {
+	const { ignoreFile, packagedDependencies, followSymlinks = false } = options;
 	const readmePath = options.readmePath ?? 'README.md';
 	const notIgnored = ['!package.json', `!${readmePath}`];
 
-	const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, options.ignoreFile, manifest.files);
+	const { rawIgnore, filesExcludes, usesFilesProperty } = await readIgnoreRules(cwd, ignoreFile, manifest.files);
 
 	// Parse raw ignore by splitting output into lines and filtering out empty lines and comments
 	const parsedIgnore = rawIgnore
@@ -1923,7 +1927,11 @@ async function collectFiles(cwd: string, manifest: ManifestPackage, options: Fil
 	);
 
 	const rules = createIgnoreRules(ignore, negate);
-	const allFiles = (await collectAllFiles(cwd, options, rules.excludesDirectory)).filter(f => !/\r$/m.test(f.path));
+	const manager = await getPackageManager(cwd, manifest, options, options.dependencies !== false);
+	const folders = await getDependencies(cwd, manager, options.dependencies !== false, packagedDependencies);
+	const allFiles = (
+		await collectAllFiles(folders, followSymlinks, rules.excludesDirectory)
+	).filter(f => !/\r$/m.test(f.path));
 	const included = allFiles.filter(f => rules.includes(f.path));
 
 	// Like npm, package the license file even when the "files" property doesn't list it
@@ -1949,12 +1957,13 @@ async function collectFiles(cwd: string, manifest: ManifestPackage, options: Fil
  * LICENSE.txt can't clash with another added license file.
  */
 async function includeDefaultLicenseFile(allFiles: IListFile[], included: IListFile[]): Promise<IListFile[]> {
-	if (included.some(file => isDefaultLicenseFile(file.path))) {
+	if (included.some(f => isDefaultLicenseFile(f.path))) {
 		return included;
 	}
 
-	const licenses = allFiles.filter(file => isDefaultLicenseFile(file.path));
-	for (const file of licenses.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) {
+	const licenseFiles = allFiles.filter(f => isDefaultLicenseFile(f.path)).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+	for (const file of licenseFiles) {
 		const stat = await fs.promises.stat(file.localPath).catch(() => undefined);
 
 		if (stat?.isFile()) {
@@ -2070,12 +2079,21 @@ export function createDefaultProcessors(manifest: ManifestPackage, options: IPac
 	];
 }
 
-export async function collect(manifest: ManifestPackage, options: IPackageOptions = {}): Promise<IFile[]> {
+export function collect(manifest: ManifestPackage, options: IPackageOptions = {}): Promise<IFile[]> {
 	const cwd = options.cwd || process.cwd();
+	const packagedDependencies = options.dependencyEntryPoints || undefined;
+	const ignoreFile = options.ignoreFile || undefined;
 	const processors = createDefaultProcessors(manifest, options);
-	const entries = await collectFiles(cwd, manifest, options);
-	const files = entries.map(file => ({ path: util.filePathToVsixPath(file.path), localPath: file.localPath }));
-	return processFiles(processors, files);
+
+	return collectFiles(cwd, manifest, { ...options, packagedDependencies, ignoreFile }).then(collectedFiles => {
+		const files = collectedFiles.map(f => {
+			// A dependency packaged in another place than it is read from, like one hoisted in an npm workspace
+			const packagedPath = path.join(cwd, f.path);
+			return { path: util.filePathToVsixPath(f.path), localPath: f.localPath, ...(packagedPath !== f.localPath && { originalPath: packagedPath }) };
+		});
+
+		return processFiles(processors, files);
+	});
 }
 
 function writeVsix(files: IFile[], packagePath: string): Promise<void> {
@@ -2127,11 +2145,12 @@ function getDefaultPackageName(manifest: ManifestPackage, options: IPackageOptio
 	return `${manifest.name}-${version}.vsix`;
 }
 
-export async function prepublish(cwd: string, manifest: ManifestPackage, options: FileOptions): Promise<void> {
+export async function prepublish(cwd: string, manifest: ManifestPackage, options: PackageManagerOptions): Promise<void> {
 	if (!manifest.scripts || !manifest.scripts['vscode:prepublish']) {
 		return;
 	}
-	const tool = await getPackageManager(cwd, options);
+
+	const tool = await getPackageManager(cwd, manifest, options);
 	const prepublish = `${tool} run vscode:prepublish`;
 
 	console.log(`Executing prepublish script '${prepublish}'...`);
@@ -2333,11 +2352,15 @@ export async function packageCommand(options: IPackageOptions = {}): Promise<any
 	util.log.done(`Packaged: ${packagePath} ` + styleText('bold', `(${files.length} files, ${packageSize})`));
 }
 
-export interface IListFilesOptions extends Omit<FileOptions, 'dependencyEntryPoints'> {
+export interface IListFilesOptions extends PackageManagerOptions {
 	readonly cwd?: string;
 	readonly manifest?: ManifestPackage;
 	readonly packagedDependencies?: string[];
+	readonly ignoreFile?: string;
+	readonly dependencies?: boolean;
 	readonly prepublish?: boolean;
+	readonly readmePath?: string;
+	readonly followSymlinks?: boolean;
 }
 
 /**
@@ -2347,10 +2370,6 @@ export async function listFiles(options: IListFilesOptions = {}): Promise<string
 	return (await listFileEntries(options)).map(file => file.path);
 }
 
-/**
- * Lists the files included in the extension's package together with their
- * physical source paths.
- */
 export async function listFileEntries(options: IListFilesOptions = {}): Promise<IListFile[]> {
 	const cwd = options.cwd ?? process.cwd();
 	const manifest = options.manifest ?? await readManifest(cwd);
@@ -2359,11 +2378,11 @@ export async function listFileEntries(options: IListFilesOptions = {}): Promise<
 		await prepublish(cwd, manifest, options);
 	}
 
-	return collectFiles(cwd, manifest, { ...options, dependencyEntryPoints: options.packagedDependencies });
+	return collectFiles(cwd, manifest, options);
 }
 
 // Same option names as `vsce package`, so the `vsce` options in package.json apply to both
-interface ILSOptions extends FileOptions {
+interface ILSOptions extends Pick<IPackageOptions, 'useYarn' | 'usePnpm' | 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'> {
 	readonly tree?: boolean;
 }
 
@@ -2375,7 +2394,7 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 	const manifest = await readManifest(cwd);
 	util.patchOptionsWithManifest(options, manifest);
 
-	const files = await collectFiles(cwd, manifest, options);
+	const files = await collectFiles(cwd, manifest, { ...options, packagedDependencies: options.dependencyEntryPoints });
 
 	if (options.tree) {
 		const printableFileStructure = await util.generateFileStructureTree(
@@ -2384,7 +2403,7 @@ export async function ls(options: ILSOptions = {}): Promise<void> {
 		);
 		console.log(printableFileStructure.join('\n'));
 	} else {
-		console.log(files.map(file => file.path).join('\n'));
+		console.log(files.map(f => f.path).join('\n'));
 	}
 }
 
@@ -2422,12 +2441,7 @@ export async function printAndValidatePackagedFiles(files: IFile[], cwd: string,
 	// Throw an error if the extension uses the files property in package.json and
 	// the package does not include at least one file for each include pattern
 	else if (manifest.files !== undefined && manifest.files.length > 0 && !options.allowUnusedFilesPattern) {
-		const localPaths = files.map(f => {
-			if (f.path.startsWith('extension/node_modules/')) {
-				return util.normalize(path.join(cwd, util.vsixPathToFilePath(f.path)));
-			}
-			return util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path)));
-		});
+		const localPaths = files.map(f => util.normalize(f.originalPath ?? (!isInMemoryFile(f) ? f.localPath : path.join(cwd, f.path))));
 		const filesIncludePatterns = splitFilesPatterns(manifest.files).includes.map(includePattern => ({ absolute: util.normalize(path.join(cwd, includePattern)), relative: includePattern }));
 
 		const unusedIncludePatterns = filesIncludePatterns.filter(includePattern => {

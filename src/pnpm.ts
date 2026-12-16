@@ -1,151 +1,354 @@
-import * as path from 'path';
-import * as fs from 'fs';
 import * as cp from 'child_process';
-import type { DependencyPath } from './npm';
-import { log } from './util';
+import * as fsSync from 'fs';
+import * as fs from 'fs/promises';
+import * as path from 'path';
+import * as semver from 'semver';
+import { convertPathToPattern } from 'tinyglobby';
+import { exists, findPnpmWorkspace, IDependencyFolder } from './packageManager';
 
-/**
- * A dependency in the output of `pnpm list --json`. pnpm prints the dependencies of a package
- * only once: later occurrences have `deduped: true` and no `dependencies`, and a package that
- * closes a dependency cycle is printed without `dependencies`.
- */
-export interface PnpmDependency {
-	name?: string;
-	from?: string;
-	version?: string;
-	path: string;
-	deduped?: boolean;
-	dependencies?: Record<string, PnpmDependency>;
-	optionalDependencies?: Record<string, PnpmDependency>;
+interface PackageJson {
+	readonly name: string;
+	readonly version: string;
+	readonly dependencies?: Record<string, string>;
+	readonly optionalDependencies?: Record<string, string>;
+	readonly peerDependencies?: Record<string, string>;
 }
 
-interface PnpmPackage {
-	readonly id: string;
-	readonly localPath: string;
-	readonly dependencies: Map<string, PnpmPackage>;
+interface PnpmListNode {
+	readonly path: string;
+	readonly version: string;
+	readonly from?: string;
+	readonly deduped?: boolean;
+	readonly dependencies?: Record<string, PnpmListNode>;
+	readonly optionalDependencies?: Record<string, PnpmListNode>;
 }
 
-// Merge all occurrences before selecting entry points: the full subtree of a deduped
-// dependency may be in a branch that the extension doesn't package.
-function readGraph(root: PnpmDependency, isInstalled: (dependency: PnpmDependency) => boolean): PnpmPackage {
-	const packages = new Map<string, PnpmPackage>();
-	const seen = new Set<PnpmDependency>();
-	function visit(name: string, node: PnpmDependency): PnpmPackage {
-		const id = node.version && !/^(link|file):/.test(node.version) ? `${node.from ?? name}@${node.version}` : node.path;
-		let pkg = packages.get(id);
-		if (!pkg) {
-			pkg = { id, localPath: node.path, dependencies: new Map() };
-			packages.set(id, pkg);
+export interface InstalledPackage {
+	readonly realPath: string;
+	readonly dependencies: Map<string, InstalledPackage>;
+	readonly missing: Set<string>;
+	peerDependencies?: Record<string, string>;
+}
+
+interface Package {
+	readonly source: InstalledPackage;
+	readonly packagedPath: string;
+	readonly parent?: Package;
+	readonly resolved: Map<string, InstalledPackage>;
+}
+
+// Start at the real package directory, as Node does after following a pnpm link.
+// Looking up the folder rather than require.resolve() also works for packages
+// with no main entry point or with an exports map hiding package.json.
+async function resolveDependency(from: string, name: string): Promise<string | undefined> {
+	if (!/^(?:@[^/\\:]+\/)?(?!\.|@)[^/\\:]+$/.test(name)) {
+		throw new Error(`Invalid dependency name '${name}' in ${from}`);
+	}
+	for (let dir = from; ; dir = path.dirname(dir)) {
+		if (path.basename(dir) !== 'node_modules') {
+			try {
+				return await fs.realpath(path.join(dir, 'node_modules', name));
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+					throw err;
+				}
+			}
 		}
-		if (seen.has(node)) {
+		if (path.dirname(dir) === dir) {
+			return undefined;
+		}
+	}
+}
+
+// pnpm's installed graph includes packageExtensions and overrides, which don't
+// change package.json. Use the names, not the virtual paths reported for hoisted installs.
+async function listProductionDependencies(cwd: string, workspace?: string): Promise<PnpmListNode> {
+	const filter = workspace ? ['--filter', '.'] : [];
+	const stdout = await runPnpm(cwd, [...filter, 'list', '--prod', '--json', '--depth=99999']);
+	const projects: PnpmListNode[] = JSON.parse(stdout);
+	const project = projects.find(project => path.relative(cwd, project.path) === '');
+	if (!project) {
+		throw new Error(`pnpm list did not return the project at ${cwd}. Run 'pnpm install' before packaging.`);
+	}
+	return project;
+}
+
+// pnpm expands a shared subtree once, possibly under an unselected entry point.
+// Hoisted copies can have different paths. Share only their dependency metadata,
+// never their installed directories: the same version can have different peers.
+function indexDependencies(project: PnpmListNode): Map<string, PnpmListNode> {
+	const expanded = new Map<string, PnpmListNode>();
+	const visit = (node: PnpmListNode) => {
+		if (!node.dependencies && !node.optionalDependencies) {
+			return;
+		}
+		expanded.set(node.path, node);
+		if (node.from && !node.version.startsWith('link:')) {
+			expanded.set(`${node.from}@${node.version}`, node);
+		}
+		Object.values(node.dependencies ?? {}).forEach(visit);
+		Object.values(node.optionalDependencies ?? {}).forEach(visit);
+	};
+	visit(project);
+	return expanded;
+}
+
+// A missing direct dependency can be an intentional removal (`overrides: { foo: '-' }`)
+// or a stale install. Only consult the lockfile when pnpm and a local manifest disagree.
+async function removalSelectors(cwd: string): Promise<string[]> {
+	const lockfile = path.join(cwd, 'pnpm-lock.yaml');
+	if (!await exists(lockfile)) {
+		return [];
+	}
+	const { parse } = await import('yaml');
+	const lock = parse(await fs.readFile(lockfile, 'utf8'));
+	return Object.keys(lock?.overrides ?? {}).filter(key => lock.overrides[key] === '-');
+}
+
+function matchesRemoval(selector: string, parent: PackageJson, name: string, spec: string): boolean {
+	// In `parent@^1>child@>=2`, only the first `>` separates the packages.
+	const separator = selector.search(/(?<![@\s|])>/);
+	if (separator !== -1) {
+		const from = selector.slice(0, separator);
+		if (from !== parent.name && !(from.startsWith(`${parent.name}@`) &&
+			semver.satisfies(parent.version, from.slice(parent.name.length + 1)))) {
+			return false;
+		}
+		selector = selector.slice(separator + 1);
+	}
+	if (!selector.startsWith(`${name}@`)) {
+		return selector === name;
+	}
+	const range = selector.slice(name.length + 1);
+	return range === spec || (semver.validRange(range) !== null && semver.validRange(spec) !== null && semver.intersects(range, spec));
+}
+
+// pnpm 11 can describe multiple virtual packages that resolve to one hoisted
+// directory. Visit each distinct expansion there, but place the directory once.
+async function getInstalledGraph(cwd: string, lockfileDir: string, project?: PnpmListNode, entryPoints?: string[]): Promise<InstalledPackage[]> {
+	const installed = new Map<string, InstalledPackage & { listings: Set<PnpmListNode> }>();
+	const pending: { pkg: InstalledPackage; listed?: PnpmListNode }[] = [];
+	const expanded = project && indexDependencies(project);
+	const get = (realPath: string, listed?: PnpmListNode) => {
+		if (listed && expanded && !listed.dependencies && !listed.optionalDependencies) {
+			listed = expanded.get(listed.path) ?? listed;
+			if (listed.deduped) {
+				listed = expanded.get(`${listed.from}@${listed.version}`);
+			}
+		}
+		let pkg = installed.get(realPath);
+		if (!pkg) {
+			pkg = { realPath, dependencies: new Map(), missing: new Set(), listings: new Set() };
+			installed.set(realPath, pkg);
+		} else if (!listed || (!listed.dependencies && !listed.optionalDependencies) || pkg.listings.has(listed)) {
 			return pkg;
 		}
-		seen.add(node);
-		const children = { ...node.dependencies, ...node.optionalDependencies };
-		// pnpm 11 and 12 can report copies of the same version in different orders.
-		for (const key of Object.keys(children).sort()) {
-			const child = children[key];
-			if (child.path === root.path || !isInstalled(child)) {
-				continue;
-			}
-			const dependency = visit(key, child);
-			if (!pkg.dependencies.has(key)) {
-				pkg.dependencies.set(key, dependency);
-			}
+		if (listed) {
+			pkg.listings.add(listed);
 		}
+		pending.push({ pkg, listed });
 		return pkg;
-	}
-	return visit('', root);
-}
+	};
 
-// Direct dependencies win. For transitive conflicts prefer the version with the most
-// dependents, leaving ties to breadth-first placement.
-function preferredVersions(root: PnpmPackage): Map<string, PnpmPackage> {
-	const preferred = new Map(root.dependencies);
-	const counts = new Map<string, Map<PnpmPackage, number>>();
-	const reachable = new Set(root.dependencies.values());
-	for (const pkg of reachable) {
-		for (const [name, dependency] of pkg.dependencies) {
-			reachable.add(dependency);
-			const versions = counts.get(name) ?? new Map<PnpmPackage, number>();
-			versions.set(dependency, (versions.get(dependency) ?? 0) + 1);
-			counts.set(name, versions);
+	const root = get(cwd, project);
+	let removals: string[] | undefined;
+	for (const { pkg, listed } of pending) {
+		const manifest: PackageJson = JSON.parse(await fs.readFile(path.join(pkg.realPath, 'package.json'), 'utf8'));
+		pkg.peerDependencies = manifest.peerDependencies;
+		// Older pnpm releases don't expand workspace links. Check the extension's
+		// own manifest too, so a missing install can't produce an incomplete VSIX.
+		const useManifest = pkg === root || !listed || listed.version.startsWith('link:');
+		const dependencies = new Set(Object.keys(listed?.dependencies ?? {}));
+		if (useManifest) {
+			for (const [name, spec] of Object.entries(manifest.dependencies ?? {})) {
+				if (dependencies.has(name)) {
+					continue;
+				}
+				removals ??= await removalSelectors(lockfileDir);
+				if (!removals.some(key => matchesRemoval(key, manifest, name, spec))) {
+					dependencies.add(name);
+				}
+			}
 		}
-	}
-	for (const [name, versions] of counts) {
-		const [first, second] = [...versions].sort((a, b) => b[1] - a[1]);
-		if (!preferred.has(name) && second && first[1] > second[1]) {
-			preferred.set(name, first[0]);
-		}
-	}
-	return preferred;
-}
-
-interface Placement {
-	readonly pkg: PnpmPackage;
-	readonly path: string;
-	readonly parent?: Placement;
-	readonly resolved: Map<string, PnpmPackage>;
-}
-
-export function getPnpmDependencyPaths(
-	roots: PnpmDependency[],
-	packagedDependencies?: string[],
-	warn: (message: string) => void = message => log.warn(message),
-	isInstalled: (dependency: PnpmDependency) => boolean = () => true
-): DependencyPath[] {
-	if (roots.length !== 1) {
-		throw new Error(`Expected pnpm to return one project, received ${roots.length}.`);
-	}
-
-	const root = readGraph(roots[0], isInstalled);
-	if (packagedDependencies) {
-		const selected = new Set(packagedDependencies);
-		for (const name of selected) {
-			if (!root.dependencies.has(name)) {
+		const optional = { ...manifest.optionalDependencies, ...listed?.optionalDependencies };
+		const names = new Set([
+			...dependencies, ...Object.keys(optional), ...Object.keys(manifest.peerDependencies ?? {}),
+		]);
+		const selected = pkg === root && entryPoints ? new Set(entryPoints) : names;
+		const resolved = await Promise.all([...selected].sort().map(async name => {
+			if (!names.has(name)) {
 				throw new Error(`Could not find dependency: ${name}`);
 			}
-		}
-		for (const name of root.dependencies.keys()) {
-			if (!selected.has(name)) {
-				root.dependencies.delete(name);
+			return { name, realPath: await resolveDependency(pkg.realPath, name) };
+		}));
+		for (const { name, realPath } of resolved) {
+			if (realPath) {
+				pkg.dependencies.set(name, get(realPath, listed?.dependencies?.[name] ?? listed?.optionalDependencies?.[name]));
+			} else if (dependencies.has(name) && !Object.hasOwn(optional, name)) {
+				throw new Error(`Missing dependency '${name}' of ${pkg.realPath}. Run 'pnpm install' before packaging.`);
+			} else {
+				pkg.missing.add(name);
 			}
 		}
 	}
+	return [...installed.values()];
+}
 
-	const preferred = preferredVersions(root);
-	const queue: Placement[] = [{ pkg: root, path: '', resolved: new Map() }];
-	for (const node of queue) {
-		for (const [name, pkg] of node.pkg.dependencies) {
-			const free: Placement[] = [];
-			let level: Placement | undefined = node;
+function getPlacementRules(graph: InstalledPackage[]) {
+	const providers = new Map<string, Map<InstalledPackage, number>>();
+	const missing = new Set<string>();
+	const peers = new Set<string>();
+	const preferred = new Map(graph[0].dependencies);
+	const names = new Map<InstalledPackage, string>();
+	const consumers = new Map<InstalledPackage, InstalledPackage[]>();
+	const local = new Set<InstalledPackage>();
+	for (const pkg of graph) {
+		for (const name of pkg.missing) {
+			missing.add(name);
+		}
+		for (const name of Object.keys(pkg.peerDependencies ?? {})) {
+			peers.add(name);
+		}
+		for (const [name, dep] of pkg.dependencies) {
+			// Keep both sides of an alias cycle together so a back edge can't
+			// silently load a second copy of an ancestor under another name.
+			if (names.has(dep) && names.get(dep) !== name) {
+				local.add(dep);
+			}
+			names.set(dep, name);
+			const counts = providers.get(name) ?? new Map<InstalledPackage, number>();
+			counts.set(dep, (counts.get(dep) ?? 0) + 1);
+			providers.set(name, counts);
+			const parents = consumers.get(dep) ?? [];
+			parents.push(pkg);
+			consumers.set(dep, parents);
+		}
+	}
+	for (const [name, counts] of providers) {
+		// Keep conflicting peer providers and their consumers together. Hoisting a
+		// missing optional dependency would also change what Node resolves.
+		if (missing.has(name) || (peers.has(name) && counts.size > 1)) {
+			for (const dep of counts.keys()) {
+				local.add(dep);
+			}
+		} else if (!preferred.has(name) && counts.size > 1) {
+			const [first, second] = [...counts].sort((a, b) => b[1] - a[1]);
+			if (first[1] > second[1]) {
+				preferred.set(name, first[0]);
+			}
+		}
+	}
+	for (const dep of local) {
+		for (const parent of consumers.get(dep) ?? []) {
+			local.add(parent);
+		}
+	}
+	return { local, preferred };
+}
+
+// Store paths are relative to the node_modules containing the metadata, which
+// can be at the workspace root even when the stores are inside a member.
+async function getInstall(cwd: string, workspace?: string) {
+	const stores = new Set<string>();
+	let hasMetadata = false;
+	for (const dir of new Set([cwd, workspace ?? cwd])) {
+		const modules = path.join(dir, 'node_modules');
+		const metadata = path.join(modules, '.modules.yaml');
+		if (!await exists(metadata)) {
+			continue;
+		}
+		hasMetadata = true;
+		const { parse } = await import('yaml');
+		const settings = parse(await fs.readFile(metadata, 'utf8'));
+		for (const store of [settings?.storeDir, settings?.virtualStoreDir]) {
+			if (typeof store === 'string') {
+				const location = path.resolve(modules, store);
+				stores.add(location);
+				// Match the real paths used by the crawler even for junctions and Windows short names.
+				if (await exists(location)) {
+					stores.add(await fs.realpath(location));
+				}
+			}
+		}
+	}
+	return { stores, hasMetadata };
+}
+
+function getIgnores(folder: string, stores: Set<string>): string[] {
+	const ignore = ['**/node_modules/**', '.pnpm/**', '.pnpm-store/**'];
+	for (const store of stores) {
+		const relative = path.relative(folder, store);
+		if (relative && !path.isAbsolute(relative) && relative.split(path.sep)[0] !== '..') {
+			ignore.push(`${convertPathToPattern(relative)}/**`);
+		}
+	}
+	return ignore;
+}
+
+/**
+ * A VSIX has no symlinks. Turn the installed production graph into a regular
+ * node_modules tree, without copying the virtual store or mutating the install.
+ */
+export async function getPnpmDependencies(cwd: string, entryPoints?: string[]): Promise<IDependencyFolder[]> {
+	// pnpm matches --filter . against real workspace paths, not Windows short names.
+	const realPath = await fs.realpath(cwd);
+	const workspace = await findPnpmWorkspace(realPath);
+	const { stores, hasMetadata } = await getInstall(realPath, workspace);
+	if (entryPoints?.length === 0) {
+		return [{ dir: cwd, prefix: '', ignore: getIgnores(realPath, stores) }];
+	}
+	// Linked-only workspaces and copied installations may have no pnpm metadata.
+	const project = hasMetadata ? await listProductionDependencies(realPath, workspace) : undefined;
+	const graph = await getInstalledGraph(realPath, workspace ?? realPath, project, entryPoints);
+	return layoutPnpmPackages(graph, cwd).map(({ source, packagedPath }) => ({
+		dir: source === graph[0] ? cwd : source.realPath,
+		prefix: path.relative(cwd, packagedPath),
+		ignore: getIgnores(source.realPath, stores),
+	}));
+}
+
+export function layoutPnpmPackages(graph: InstalledPackage[], cwd: string): Package[] {
+	const { local, preferred } = getPlacementRules(graph);
+	const root: Package = { source: graph[0], packagedPath: cwd, resolved: new Map() };
+	const packages = [root];
+
+	// Breadth first: reserve all direct names before hoisting transitive dependencies.
+	for (const pkg of packages) {
+		for (const [name, source] of pkg.source.dependencies) {
+			const free: Package[] = [];
+			let level: Package | undefined = pkg;
 			while (level && !level.resolved.has(name)) {
-				if (!level.parent && preferred.has(name) && preferred.get(name) !== pkg) {
+				if (level === root && preferred.has(name) && preferred.get(name) !== source) {
 					break;
 				}
 				free.push(level);
 				level = level.parent;
 			}
 
-			if (level?.resolved.get(name) !== pkg) {
-				const parent = free.at(-1);
-				let ancestor = parent;
-				while (ancestor && ancestor.pkg !== pkg) {
-					ancestor = ancestor.parent;
+			if (level?.resolved.get(name) !== source) {
+				const parent = local.has(source) ? pkg : free.at(-1);
+				if (!parent) {
+					throw new Error(`Cannot resolve conflicting dependency '${name}' at ${pkg.packagedPath}.`);
 				}
-				if (!parent || ancestor) {
-					warn(`Could not place ${name} (${pkg.id}) in node_modules for ${node.path || 'the extension'}.`);
+				const packagedPath = path.join(parent.packagedPath, 'node_modules', name);
+				for (let ancestor: Package | undefined = pkg; ancestor; ancestor = ancestor.parent) {
+					if (ancestor.source === source) {
+						throw new Error(`Cannot package circular dependency '${name}' at ${packagedPath} without symlinks. Bundle the extension instead.`);
+					}
+				}
+				packages.push({ source, packagedPath, parent, resolved: new Map() });
+				parent.resolved.set(name, source);
+				if (parent === pkg) {
 					continue;
 				}
-				queue.push({ pkg, path: path.posix.join(parent.path, 'node_modules', name), parent, resolved: new Map() });
 			}
-			// Reserve every intervening folder, or a later placement could shadow this resolution.
+			// A later placement must not shadow a dependency resolved from an ancestor.
 			for (const folder of free) {
-				folder.resolved.set(name, pkg);
+				folder.resolved.set(name, source);
 			}
 		}
 	}
-	return queue.map(({ pkg, path }) => ({ localPath: pkg.localPath, path }));
+	return packages;
 }
 
 interface SpawnCommand {
@@ -164,8 +367,8 @@ interface CommandContext {
 
 function isExecutableFile(file: string): boolean {
 	try {
-		fs.accessSync(file, fs.constants.X_OK);
-		return fs.statSync(file).isFile();
+		fsSync.accessSync(file, fsSync.constants.X_OK);
+		return fsSync.statSync(file).isFile();
 	} catch (error) {
 		if (error instanceof Error && 'code' in error && ['ENOENT', 'EACCES', 'ENOTDIR', 'EPERM'].includes(String(error.code))) {
 			return false;
@@ -257,18 +460,4 @@ export async function runPnpm(cwd: string, args: string[], stdio: 'pipe' | 'inhe
 			}
 		});
 	});
-}
-
-export async function getPnpmDependencies(cwd: string, packagedDependencies?: string[]): Promise<DependencyPath[]> {
-	// pnpm matches `--filter .` against real workspace paths, not Windows short names like RUNNER~1.
-	const projectDir = await fs.promises.realpath(cwd);
-	const stdout = await runPnpm(projectDir, ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.']);
-	const [root, ...dependencies] = getPnpmDependencyPaths(
-		JSON.parse(stdout),
-		packagedDependencies,
-		undefined,
-		dependency => fs.existsSync(dependency.path)
-	);
-	// pnpm reports real paths; keep the extension's own files relative to `cwd`, as with npm and yarn.
-	return [{ ...root, localPath: cwd }, ...dependencies];
 }

@@ -24,7 +24,6 @@ export enum PackageManager {
 	Npm,
 	Yarn,
 	None,
-	// Added last, so the values of the existing members don't change.
 	Pnpm,
 }
 
@@ -79,11 +78,12 @@ export function publish(options: IPublishOptions = {}): Promise<any> {
 }
 
 function listOptions(options: IListFilesOptions) {
+	const dependencies = options.packageManager !== PackageManager.None;
 	return {
 		...options,
-		useYarn: options.packageManager === PackageManager.Yarn,
-		usePnpm: options.packageManager === PackageManager.Pnpm,
-		dependencies: options.packageManager !== PackageManager.None,
+		useYarn: dependencies ? options.packageManager === PackageManager.Yarn : undefined,
+		usePnpm: dependencies ? options.packageManager === PackageManager.Pnpm : undefined,
+		dependencies,
 	};
 }
 

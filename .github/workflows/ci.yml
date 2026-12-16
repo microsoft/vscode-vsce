@@ -9,16 +9,19 @@ on:
 permissions:
   contents: read
 
-env:
-  PNPM_VERSION: 11.28.8
-
 jobs:
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            pnpm: 12.15.0
+          - os: windows-latest
+            pnpm: 11.28.8
+          - os: macos-latest
+            pnpm: 12.15.0
     
     steps:
       - name: Checkout code
@@ -33,16 +36,13 @@ jobs:
       
       - name: Install dependencies
         run: npm ci
-      
+
       - name: Install pnpm
-        run: |
-          npm install --global pnpm@${{ env.PNPM_VERSION }}
-          pnpm --version
+        run: npm install --global pnpm@${{ matrix.pnpm }}
 
       - name: Run tests
         run: npm test
         env:
-          # Fail instead of skipping the tests that run pnpm.
           VSCE_TEST_REQUIRE_PNPM: '1'
 
       - name: Install Linux credential-test prerequisites

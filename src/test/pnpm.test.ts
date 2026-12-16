@@ -1,495 +1,640 @@
 import * as assert from 'assert';
+import { execFileSync, execSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
-import { listFileEntries as listPackageFiles, PackageManager } from '../api';
-import { listFileEntries, pack, prepublish } from '../package';
+import { tmpdir } from 'os';
+import { listFileEntries, listFiles, PackageManager } from '../api';
+import { getPackageManager } from '../packageManager';
+import { listFileEntries as listEntries, listFiles as list, pack, prepublish } from '../package';
+import { getPnpmCommand, InstalledPackage, layoutPnpmPackages, runPnpm } from '../pnpm';
 import { patchOptionsWithManifest } from '../util';
-import { detectPnpm } from '../npm';
-import { getPnpmCommand, getPnpmDependencyPaths, PnpmDependency as TestDependency, runPnpm } from '../pnpm';
+import { readZip } from '../zip';
+import { fakePnpm, runVsce } from './cli';
 
-describe('pnpm dependencies', () => {
-	const root = (dependencies: Record<string, TestDependency>): TestDependency => ({
-		name: 'extension',
-		version: '1.0.0',
-		path: '/extension',
-		dependencies,
+describe('pnpm', function () {
+	this.timeout(30_000);
+	let root: string;
+	let cwd: string;
+
+	beforeEach(() => {
+		root = fs.mkdtempSync(path.join(fs.realpathSync(tmpdir()), 'vsce-pnpm-'));
+		cwd = path.join(root, 'packages', 'extension');
+		fs.mkdirSync(cwd, { recursive: true });
 	});
-	const dep = (id: string, dependencies?: Record<string, TestDependency>): TestDependency => {
-		const [name, version] = id.split('@');
-		return { from: name, version, path: `/store/${id}`, dependencies };
-	};
-	const deduped = (id: string): TestDependency => ({ ...dep(id), deduped: true });
-	const paths = (result: { localPath: string; path: string }[]) =>
-		result.map(({ localPath, path }) => `${path || '.'} <- ${localPath}`);
-	const noWarnings = (message: string) => assert.fail(message);
 
-	it('places a shared dependency once, at the top', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ first: dep('first@1', { shared: dep('shared@1') }), second: dep('second@1', { shared: deduped('shared@1') }) })],
-			undefined,
-			noWarnings
+	afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+
+	function writePackage(dir: string, fields: object, code?: string): void {
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+			name: path.basename(dir), version: '1.0.0', engines: { vscode: '*' }, ...fields,
+		}));
+		if (code) {
+			fs.writeFileSync(path.join(dir, 'index.js'), code);
+		}
+	}
+
+	function link(modules: string, name: string, target: string): void {
+		const dest = path.join(modules, name);
+		fs.mkdirSync(path.dirname(dest), { recursive: true });
+		fs.symlinkSync(target, dest, 'junction');
+	}
+
+	async function runPackage() {
+		const packagePath = path.join(root, 'extension.vsix');
+		await pack({ cwd, packagePath, allowMissingRepository: true, skipLicense: true });
+		const unpacked = path.join(root, 'unpacked');
+		const entries = await readZip(packagePath, name => name.startsWith('extension/'));
+		for (const [name, bytes] of entries) {
+			const target = path.join(unpacked, name);
+			fs.mkdirSync(path.dirname(target), { recursive: true });
+			fs.writeFileSync(target, bytes);
+		}
+		const files = [...entries.keys()].map(name => name.slice('extension/'.length)).sort();
+		const stdout = execFileSync(process.execPath, ['extension/index.js'], { cwd: unpacked, encoding: 'utf8' }).trim();
+		return { files, stdout };
+	}
+
+	it('detects pnpm projects and workspaces without overriding npm or Yarn selections', async () => {
+		const detect = (packageManager?: string) => getPackageManager(cwd, { packageManager }, {});
+		fs.writeFileSync(path.join(root, 'pnpm-lock.yaml'), '');
+		assert.strictEqual(await detect(), 'npm');
+		assert.strictEqual(await detect('pnpm@10.0.0'), 'pnpm');
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		assert.strictEqual(await detect(), 'pnpm');
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*", "!packages/extension"]');
+		assert.strictEqual(await detect(), 'npm');
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		assert.strictEqual(await detect('npm@11.0.0'), 'npm');
+		assert.strictEqual(await getPackageManager(cwd, {}, { useYarn: false }), 'npm');
+		assert.strictEqual(await getPackageManager(cwd, {}, { usePnpm: false }), 'npm');
+		fs.writeFileSync(path.join(cwd, 'npm-shrinkwrap.json'), '{}');
+		assert.strictEqual(await detect(), 'npm');
+		fs.unlinkSync(path.join(cwd, 'npm-shrinkwrap.json'));
+		fs.writeFileSync(path.join(cwd, 'package-lock.json'), '{}');
+		assert.strictEqual(await detect(), 'npm');
+		fs.writeFileSync(path.join(cwd, 'yarn.lock'), '');
+		assert.strictEqual(await detect(), 'yarn');
+		assert.strictEqual(await getPackageManager(cwd, {}, { usePnpm: true }), 'pnpm');
+		await assert.rejects(getPackageManager(cwd, {}, { useYarn: true, usePnpm: true }), /both pnpm and Yarn/);
+	});
+
+	it('accepts negative CLI switches without treating them as conflicting selections', async () => {
+		writePackage(cwd, {});
+		for (const flags of [['--no-pnpm', '--yarn'], ['--pnpm', '--no-yarn'], ['--no-pnpm', '--no-yarn']]) {
+			const { stdout } = await runVsce(cwd, ['ls', '--no-dependencies', ...flags]);
+			assert.strictEqual(stdout.trim(), 'package.json');
+		}
+		await assert.rejects(runVsce(cwd, ['ls', '--pnpm', '--yarn']), (err: { stdout: string; stderr: string }) =>
+			/both pnpm and Yarn/.test(err.stdout + err.stderr)
 		);
+	});
 
-		assert.deepStrictEqual(result, [
-			{ localPath: '/extension', path: '' },
-			{ localPath: '/store/first@1', path: 'node_modules/first' },
-			{ localPath: '/store/second@1', path: 'node_modules/second' },
-			{ localPath: '/store/shared@1', path: 'node_modules/shared' },
+	it('uses the first pnpm on PATH for prepublish, versioning and listing from a path with spaces', async () => {
+		writePackage(cwd, {
+			publisher: 'test', packageManager: 'pnpm@11.0.0', scripts: { 'vscode:prepublish': 'exit 1' },
+			files: ['index.js'],
+		}, 'exports.activate = () => {};');
+		fs.mkdirSync(path.join(cwd, 'node_modules'));
+		fs.writeFileSync(path.join(cwd, 'node_modules', '.modules.yaml'), '{}');
+		const tools = path.join(root, 'my tools');
+		fs.mkdirSync(tools);
+		const env = fakePnpm(tools, `
+			const fs = require('fs');
+			const args = process.argv.slice(2);
+			fs.appendFileSync('calls.log', args.join(' ') + '\\n');
+			if (args[0] === 'list') {
+				console.log(JSON.stringify([{ path: process.cwd() }]));
+			}
+		`);
+		await runVsce(cwd, ['package', 'patch', '--no-git-tag-version', '--skip-license', '--allow-missing-repository'], env);
+		assert.deepStrictEqual(fs.readFileSync(path.join(cwd, 'calls.log'), 'utf8').trim().split('\n'), [
+			'run vscode:prepublish', 'version patch --no-git-tag-version', 'list --prod --json --depth=99999',
 		]);
 	});
 
-	it('nests a dependency only when another version is in the way', () => {
-		const result = getPnpmDependencyPaths(
-			[
-				root({
-					a: dep('a@1', { c: dep('c@1', { d: dep('d@1') }) }),
-					b: dep('b@1', { c: dep('c@1', { d: deduped('d@1') }) }),
-					c: dep('c@2', { d: dep('d@2') }),
-				}),
-			],
-			undefined,
-			noWarnings
-		);
+	it('fails rather than packaging another workspace member or ignoring a pnpm error', async () => {
+		writePackage(cwd, {});
+		fs.mkdirSync(path.join(cwd, 'node_modules'));
+		fs.writeFileSync(path.join(cwd, 'node_modules', '.modules.yaml'), '{}');
+		const env = fakePnpm(root, `
+			if (process.env.FAIL_LIST) {
+				console.error('pnpm failed to read the lockfile');
+				process.exit(1);
+			}
+			console.log(JSON.stringify([{ path: process.cwd() + '/sibling' }]));
+		`);
+		const ls = (extra: NodeJS.ProcessEnv) => runVsce(cwd, ['ls'], { ...env, ...extra });
+		await assert.rejects(ls({}), (err: { stdout: string; stderr: string }) =>
+			/pnpm list did not return the project/.test(err.stdout + err.stderr));
+		await assert.rejects(ls({ FAIL_LIST: '1' }), (err: { stdout: string; stderr: string }) =>
+			/pnpm failed to read the lockfile/.test(err.stdout + err.stderr));
+	});
 
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@1',
-			'node_modules/c <- /store/c@2',
-			'node_modules/a/node_modules/c <- /store/c@1',
-			'node_modules/b/node_modules/c <- /store/c@1',
-			'node_modules/d <- /store/d@2',
-			'node_modules/a/node_modules/d <- /store/d@1',
-			'node_modules/b/node_modules/d <- /store/d@1',
+	it('runs an extracted VSIX with aliases, conflicting versions, peers, assets and a cycle', async () => {
+		// Reproduce pnpm's isolated layout without requiring pnpm or a registry in CI.
+		const modules = path.join(cwd, 'node_modules');
+		const store = (id: string) => path.join(modules, '.pnpm', id, 'node_modules');
+		const lib = path.join(store('@scope+lib@1'), '@scope', 'lib');
+		const oldHost = path.join(store('host@1'), 'host');
+		const newHost = path.join(store('host@2'), 'host');
+		const plugin = path.join(store('plugin@1_host@1'), 'plugin');
+		const middle = path.join(store('middle@1_host@1'), 'middle');
+		writePackage(cwd, {
+			publisher: 'test', main: './index.js', activationEvents: [],
+			dependencies: { alias: 'npm:@scope/lib@1', host: '2' },
+			optionalDependencies: { absent: '*' },
+			devDependencies: { dev: '*' },
+			files: ['index.js', 'node_modules/alias', 'node_modules/host'],
+		}, `const lib = require('alias'); console.log([require('host').n, lib.n, lib.same, lib.asset].join(':'));`);
+		fs.writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), '');
+		fs.writeFileSync(path.join(cwd, 'LICENSE'), 'MIT');
+		writePackage(lib, { name: '@scope/lib', dependencies: { middle: '1', host: '1' } }, `
+			exports.n = require('host').n;
+			exports.same = require('middle') === require('host');
+			exports.asset = require('fs').readFileSync(__dirname + '/asset.txt', 'utf8');
+		`);
+		fs.writeFileSync(path.join(lib, 'asset.txt'), 'ok');
+		writePackage(oldHost, {}, 'exports.n = 1;');
+		writePackage(newHost, { version: '2.0.0' }, 'exports.n = 2;');
+		writePackage(middle, { dependencies: { plugin: '1' } }, `module.exports = require('plugin');`);
+		writePackage(plugin, { peerDependencies: { host: '*' }, dependencies: { alias: '*' } },
+			`require('alias'); module.exports = require('host');`);
+		writePackage(path.join(modules, 'dev'), {});
+		link(modules, 'alias', lib);
+		link(modules, 'host', newHost);
+		link(store('@scope+lib@1'), 'middle', middle);
+		link(store('middle@1_host@1'), 'plugin', plugin);
+		link(store('@scope+lib@1'), 'host', oldHost);
+		link(store('plugin@1_host@1'), 'host', oldHost);
+		link(store('plugin@1_host@1'), 'alias', lib);
+
+		const { files, stdout } = await runPackage();
+		assert.strictEqual(stdout, '2:1:true:ok');
+		assert.deepStrictEqual(files, (await list({ cwd, followSymlinks: true })).map(f => f === 'LICENSE' ? 'license.txt' : f).sort());
+		assert.ok(!files.some(name => name.includes('.pnpm') || name.includes('..') || name.includes('/dev/')));
+	});
+
+	it('keeps the same plugin version bound to each of its installed peer providers', async () => {
+		writePackage(cwd, { publisher: 'test', dependencies: { a: '*', b: '*' }, files: ['index.js', 'node_modules'] },
+			`console.log(require('a'), require('b'));`);
+		for (const [name, version] of [['a', '1'], ['b', '2']]) {
+			const loader = path.join(cwd, 'node_modules', name);
+			const modules = path.join(loader, 'node_modules');
+			writePackage(loader, { dependencies: { plugin: '1', host: version } },
+				`module.exports = require('plugin') === require('host') && require('plugin').version;`);
+			writePackage(path.join(modules, 'host'), { version: `${version}.0.0` }, `exports.version = ${version};`);
+			writePackage(path.join(modules, 'plugin'), { peerDependencies: { host: '*' } }, `module.exports = require('host');`);
+		}
+		fs.writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), '');
+		assert.strictEqual((await runPackage()).stdout, '1 2');
+	});
+
+	it('uses the full subtree of a deduped hoisted copy even when its branch was not selected', async () => {
+		writePackage(cwd, { dependencies: { first: '*', second: '*' } });
+		const modules = path.join(cwd, 'node_modules');
+		writePackage(path.join(modules, 'second'), { dependencies: { shared: '1' } });
+		writePackage(path.join(modules, 'second/node_modules/shared'), {});
+		writePackage(path.join(modules, 'injected'), {});
+		fs.writeFileSync(path.join(modules, '.modules.yaml'), 'nodeLinker: hoisted');
+		const env = fakePnpm(root, `
+			const shared = { from: 'shared', version: '1.0.0' };
+			const second = { path: '/second', version: '1', dependencies: {
+				shared: { ...shared, path: '/second/node_modules/shared', deduped: true },
+			} };
+			const first = { path: '/first', version: '1', dependencies: {
+				shared: { ...shared, path: '/first/node_modules/shared', dependencies: {
+					injected: { path: '/injected', version: '1' },
+				} },
+			} };
+			console.log(JSON.stringify([{ path: process.cwd(), dependencies: { second, first } }]));
+		`);
+		const { stdout } = await runVsce(cwd, ['ls', '--packagedDependencies', 'second'], env);
+		assert.deepStrictEqual(stdout.trim().split(/\r?\n/).sort(), [
+			'node_modules/injected/package.json', 'node_modules/second/package.json', 'node_modules/shared/package.json', 'package.json',
 		]);
 	});
 
-	it('keeps the top-level folder for the version most packages depend on', () => {
-		const result = getPnpmDependencyPaths(
-			[
-				root({
-					editor: dep('editor@1', { entities: dep('entities@6') }),
-					'markdown-it': dep('markdown-it@1', { entities: dep('entities@4') }),
-					parser: dep('parser@1', { serializer: dep('serializer@1', { entities: deduped('entities@4') }) }),
-				}),
-			],
-			undefined,
-			noWarnings
-		);
+	describe('pnpm list fixtures', () => {
+		interface Listing {
+			path: string;
+			version: string;
+			dependencies?: Record<string, Listing>;
+		}
 
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/editor <- /store/editor@1',
-			'node_modules/markdown-it <- /store/markdown-it@1',
-			'node_modules/parser <- /store/parser@1',
-			'node_modules/editor/node_modules/entities <- /store/entities@6',
-			'node_modules/entities <- /store/entities@4',
-			'node_modules/serializer <- /store/serializer@1',
-		]);
-	});
+		async function replay(version: string, fixture: string, selected?: string[]) {
+			const fixturePath = path.join(__dirname, 'fixtures', 'pnpm', version, `${fixture}.json`);
+			const json = fs.readFileSync(fixturePath, 'utf8');
+			const [project]: Listing[] = JSON.parse(json);
+			const modules = path.join(cwd, 'node_modules');
+			writePackage(cwd, {});
+			fs.mkdirSync(modules);
+			fs.writeFileSync(path.join(modules, '.modules.yaml'), '{}');
 
-	it('keeps the top-level folder for the version the extension depends on', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ a: dep('a@1', { x: dep('x@1') }), b: dep('b@1', { x: deduped('x@1') }), x: dep('x@2') })],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@1',
-			'node_modules/x <- /store/x@2',
-			'node_modules/a/node_modules/x <- /store/x@1',
-			'node_modules/b/node_modules/x <- /store/x@1',
-		]);
-	});
-
-	it('uses the dependencies of deduped packages from their first occurrence', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ a: dep('a@1', { shared: deduped('shared@1') }), b: dep('b@1', { shared: dep('shared@1', { leaf: dep('leaf@1') }) }) })],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@1',
-			'node_modules/shared <- /store/shared@1',
-			'node_modules/leaf <- /store/leaf@1',
-		]);
-	});
-
-	it('terminates on dependency cycles', () => {
-		// pnpm prints the package that closes a cycle without its dependencies.
-		const result = getPnpmDependencyPaths(
-			[root({ a: dep('a@1', { b: dep('b@1', { a: dep('a@1'), c: dep('c@1', { b: dep('b@1') }) }) }) })],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@1',
-			'node_modules/c <- /store/c@1',
-		]);
-	});
-
-	it('expands a shared graph node only once even when it links back to itself', () => {
-		const a = dep('a@1');
-		a.dependencies = { a, b: dep('b@1') };
-		assert.deepStrictEqual(paths(getPnpmDependencyPaths([root({ a })], undefined, noWarnings)), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@1',
-		]);
-	});
-
-	it('terminates on a dependency cycle through another version', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ a: dep('a@2', { b: dep('b@1', { a: dep('a@1', { b: deduped('b@1') }) }) }) })],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@2',
-			'node_modules/b <- /store/b@1',
-			'node_modules/b/node_modules/a <- /store/a@1',
-		]);
-	});
-
-	it('stops nesting and warns when versions alternate in a cycle', () => {
-		const warnings: string[] = [];
-		const result = getPnpmDependencyPaths(
-			[
-				root({
-					a: dep('a@1', { b: dep('b@1', { a: dep('a@2', { b: dep('b@2', { a: deduped('a@1') }) }) }) }),
-					b: deduped('b@2'),
-				}),
-			],
-			undefined,
-			message => warnings.push(message)
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@2',
-			'node_modules/a/node_modules/b <- /store/b@1',
-			'node_modules/a/node_modules/a <- /store/a@2',
-			'node_modules/a/node_modules/a/node_modules/b <- /store/b@2',
-		]);
-		assert.deepStrictEqual(warnings, [
-			'Could not place a (a@1) in node_modules for node_modules/a/node_modules/a/node_modules/b.',
-		]);
-	});
-
-	it('does not hide a version that an already placed package resolves', () => {
-		const result = getPnpmDependencyPaths(
-			[
-				root({
-					a: dep('a@1', { b: dep('b@1', { n: dep('n@1'), p: dep('p@1', { n: dep('n@2') }) }) }),
-					b: dep('b@2'),
-					n: deduped('n@1'),
-					p: dep('p@2'),
-				}),
-			],
-			undefined,
-			noWarnings
-		);
-
-		// n@2 can't go to node_modules/a/node_modules/n, because b@1 there resolves n@1 from the top.
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/a <- /store/a@1',
-			'node_modules/b <- /store/b@2',
-			'node_modules/n <- /store/n@1',
-			'node_modules/p <- /store/p@2',
-			'node_modules/a/node_modules/b <- /store/b@1',
-			'node_modules/a/node_modules/p <- /store/p@1',
-			'node_modules/a/node_modules/p/node_modules/n <- /store/n@2',
-		]);
-	});
-
-	it('skips packages that pnpm lists but did not install', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ canvas: dep('canvas@1', { 'canvas-darwin': dep('canvas-darwin@1'), 'canvas-linux': dep('canvas-linux@1') }) })],
-			undefined,
-			noWarnings,
-			dependency => dependency.path !== '/store/canvas-linux@1'
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/canvas <- /store/canvas@1',
-			'node_modules/canvas-darwin <- /store/canvas-darwin@1',
-		]);
-	});
-
-	it('places aliased dependencies under their alias', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ alias: { ...dep('real@1'), from: 'real' }, real: dep('real@2') })],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), [
-			'. <- /extension',
-			'node_modules/alias <- /store/real@1',
-			'node_modules/real <- /store/real@2',
-		]);
-	});
-
-	it('identifies local packages by folder and skips references to the extension itself', () => {
-		const result = getPnpmDependencyPaths(
-			[
-				root({
-					lib: {
-						from: 'lib',
-						version: 'link:../lib',
-						path: '/lib',
-						dependencies: { extension: { from: 'extension', version: 'link:../extension', path: '/extension' } },
-					},
-				}),
-			],
-			undefined,
-			noWarnings
-		);
-
-		assert.deepStrictEqual(paths(result), ['. <- /extension', 'node_modules/lib <- /lib']);
-	});
-
-	it('collects selected dependency closures', () => {
-		const result = getPnpmDependencyPaths(
-			[root({ first: dep('first@1', { child: dep('child@1') }), second: dep('second@1') })],
-			['first'],
-			noWarnings
-		);
-
-		assert.deepStrictEqual(result, [
-			{ localPath: '/extension', path: '' },
-			{ localPath: '/store/first@1', path: 'node_modules/first' },
-			{ localPath: '/store/child@1', path: 'node_modules/child' },
-		]);
-	});
-
-	it('supports an empty selected dependency list', () => {
-		assert.deepStrictEqual(getPnpmDependencyPaths([root({ first: dep('first@1') })], []), [
-			{ localPath: '/extension', path: '' },
-		]);
-	});
-
-	it('supports a project without dependencies', () => {
-		assert.deepStrictEqual(getPnpmDependencyPaths([{ name: 'extension', path: '/extension' }]), [
-			{ localPath: '/extension', path: '' },
-		]);
-	});
-
-	it('rejects missing selected dependencies', () => {
-		assert.throws(() => getPnpmDependencyPaths([root({})], ['missing']), /Could not find dependency: missing/);
-	});
-
-	it('rejects multiple projects', () => {
-		assert.throws(() => getPnpmDependencyPaths([root({}), root({})]), /Expected pnpm to return one project/);
-	});
-
-	it('resolves every dependency to the right version in random dependency graphs', () => {
-		let seed = 42;
-		const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
-		const names = ['a', 'b', 'c', 'd', 'e', 'f'];
-		let runsWithWarnings = 0;
-
-		for (let run = 0; run < 500; run++) {
-			// A dense random graph: every name@version depends on random versions of other names, with many cycles.
-			const graph = new Map<string, Map<string, string>>();
-			for (const name of names) {
-				for (let version = 1; version <= 3; version++) {
-					const dependencies = new Map<string, string>();
-					for (const other of names) {
-						if (other !== name && random() < 0.25) {
-							dependencies.set(other, `${other}@${1 + Math.floor(random() * 3)}`);
-						}
+			// Supply installed folders separately: pnpm can list virtual paths that don't exist on disk.
+			const installed = new Map<string, string>();
+			function install(dir: string, node: Listing) {
+				for (const [name, child] of Object.entries(node.dependencies ?? {})) {
+					const id = `${name}@${child.version}`;
+					let folder = installed.get(id);
+					if (!folder) {
+						folder = path.join(root, 'store', String(installed.size));
+						installed.set(id, folder);
+						writePackage(folder, { name, version: child.version });
 					}
-					graph.set(`${name}@${version}`, dependencies);
+					link(path.join(dir, 'node_modules'), name, folder);
+					install(folder, child);
 				}
 			}
-			const rootDependencies = new Map<string, string>();
-			for (const name of names) {
-				if (random() < 0.4) {
-					rootDependencies.set(name, `${name}@${1 + Math.floor(random() * 3)}`);
+			install(cwd, project);
+
+			const previous = process.env.npm_execpath;
+			try {
+				const entry = path.join(root, 'pnpm.cjs');
+				fs.writeFileSync(entry, `
+					const [project] = require(${JSON.stringify(fixturePath)});
+					console.log(JSON.stringify([{ ...project, path: process.cwd() }]));
+				`);
+				process.env.npm_execpath = entry;
+				const files = await listFileEntries({ cwd, packageManager: PackageManager.Pnpm, packagedDependencies: selected });
+				return files.map(file => {
+					const { version } = JSON.parse(fs.readFileSync(file.localPath, 'utf8'));
+					const folder = path.posix.dirname(file.path);
+					return [folder === '.' ? '' : folder, folder === '.' || /^(file|link):/.test(version) ? undefined : version];
+				}).sort();
+			} finally {
+				if (previous === undefined) {
+					delete process.env.npm_execpath;
+				} else {
+					process.env.npm_execpath = previous;
 				}
-			}
-
-			// Print it like pnpm: dependencies once per package, cycles cut.
-			const printed = new Set<string>();
-			const print = (dependencies: Map<string, string>, ancestors: string[]): Record<string, TestDependency> => {
-				const result: Record<string, TestDependency> = {};
-				for (const [name, id] of [...dependencies].sort()) {
-					if (ancestors.includes(id)) {
-						result[name] = dep(id);
-					} else if (printed.has(id)) {
-						result[name] = deduped(id);
-					} else {
-						printed.add(id);
-						result[name] = dep(id, print(graph.get(id)!, [...ancestors, id]));
-					}
-				}
-				return result;
-			};
-
-			// Warnings name the dependencies that can't be resolved, as `npm ls` would report them invalid.
-			const unresolved = new Set<string>();
-			const result = getPnpmDependencyPaths([root(print(rootDependencies, []))], undefined, message => {
-				const [, name, location] = /^Could not place (\S+) \(.*\) in node_modules for (.*)\.$/.exec(message)!;
-				unresolved.add(`${location} ${name}`);
-			});
-			if (unresolved.size > 0) {
-				runsWithWarnings++;
-			}
-
-			const placed = new Map(result.map(({ path, localPath }) => [path, localPath]));
-			assert.strictEqual(placed.size, result.length, 'every folder is used once');
-
-			const check = (location: string, dependencies: Map<string, string>) => {
-				for (const [name, id] of dependencies) {
-					if (unresolved.has(`${location || 'the extension'} ${name}`)) {
-						continue;
-					}
-					let found: string | undefined;
-					for (let level = location; found === undefined; level = level.replace(/\/?node_modules\/[^/]+$/, '')) {
-						found = placed.get(level ? `${level}/node_modules/${name}` : `node_modules/${name}`);
-						if (!level) {
-							break;
-						}
-					}
-					assert.strictEqual(found, `/store/${id}`, `run ${run}: ${name} from ${location || '.'}`);
-				}
-			};
-			check('', rootDependencies);
-			for (const { path, localPath } of result.slice(1)) {
-				check(path, graph.get(localPath.slice('/store/'.length))!);
 			}
 		}
 
-		assert.ok(runsWithWarnings < 250, `${runsWithWarnings} runs had cycles through alternating versions`);
+		const extension: [string, string | undefined][] = [
+			['', undefined],
+			['node_modules/@vscode/l10n', '0.0.18'],
+			['node_modules/chalk', '4.1.2'],
+			['node_modules/es5-ext', '0.10.64'],
+			['node_modules/lib', undefined],
+			['node_modules/strip-ansi', '7.1.0'],
+			['node_modules/wrap-ansi', '7.0.0'],
+			['node_modules/ansi-styles', '4.3.0'],
+			['node_modules/supports-color', '7.2.0'],
+			['node_modules/es6-iterator', '2.0.3'],
+			['node_modules/es6-symbol', '3.1.4'],
+			['node_modules/esniff', '2.0.1'],
+			['node_modules/next-tick', '1.1.0'],
+			['node_modules/ms', '2.1.3'],
+			['node_modules/ansi-regex', '6.4.0'],
+			['node_modules/string-width', '4.2.3'],
+			['node_modules/wrap-ansi/node_modules/strip-ansi', '6.0.1'],
+			['node_modules/color-convert', '2.0.1'],
+			['node_modules/has-flag', '4.0.0'],
+			['node_modules/d', '1.0.2'],
+			['node_modules/ext', '1.7.0'],
+			['node_modules/event-emitter', '0.3.5'],
+			['node_modules/type', '2.7.3'],
+			['node_modules/emoji-regex', '8.0.0'],
+			['node_modules/is-fullwidth-code-point', '3.0.0'],
+			['node_modules/string-width/node_modules/strip-ansi', '6.0.1'],
+			['node_modules/wrap-ansi/node_modules/ansi-regex', '5.0.1'],
+			['node_modules/color-name', '1.1.4'],
+			['node_modules/string-width/node_modules/ansi-regex', '5.0.1'],
+		];
+
+		for (const version of ['11', '12']) {
+			for (const fixture of ['workspace-hoisted', 'workspace-isolated', 'standalone-hoisted', 'standalone-isolated']) {
+				it(`maps pnpm ${version} ${fixture} to the npm package layout`, async () => {
+					assert.deepStrictEqual(await replay(version, fixture), extension.slice().sort());
+				});
+			}
+			for (const fixture of ['standalone-no-dependencies', 'workspace-hoisted-no-dependencies', 'workspace-isolated-no-dependencies']) {
+				it(`lists just the extension for pnpm ${version} ${fixture}`, async () => {
+					assert.deepStrictEqual(await replay(version, fixture), [['', undefined]]);
+				});
+			}
+			it(`selects the requested subtree from pnpm ${version}`, async () => {
+				assert.deepStrictEqual(await replay(version, 'packaged-dependencies', ['which']), [
+					['', undefined], ['node_modules/isexe', '2.0.0'], ['node_modules/which', '1.3.1'],
+				]);
+			});
+		}
+	});
+
+	describe('offline installs', function () {
+		this.timeout(120_000);
+
+		before(function () {
+			if (!process.env.VSCE_TEST_REQUIRE_PNPM && spawnSync('pnpm --version', { shell: true }).status !== 0) {
+				this.skip();
+			}
+		});
+
+		for (const linker of ['isolated', 'hoisted']) {
+			it(`packages a standalone extension with shared file: dependencies and conflicting versions (${linker})`, async () => {
+				const sibling = (name: string) => path.join(cwd, '..', name);
+				const hoisted = linker === 'hoisted';
+				writePackage(cwd, {
+					publisher: 'test', files: ['index.js', 'node_modules'],
+					dependencies: { first: 'file:../first', second: 'file:../second', shared: 'file:../v2' },
+					devDependencies: hoisted ? { leaf: 'file:../leaf' } : {},
+				}, `console.log(require('first'), require('second'), require('shared'));`);
+				for (const name of ['first', 'second']) {
+					writePackage(sibling(name), { dependencies: { shared: 'file:../v1' } }, `module.exports = require('shared');`);
+				}
+				writePackage(sibling('v1'), { name: 'shared', dependencies: hoisted ? {} : { leaf: 'file:../leaf' } },
+					`module.exports = require('leaf');`);
+				writePackage(sibling('v2'), { name: 'shared', version: '2.0.0' }, 'module.exports = 2;');
+				writePackage(sibling('leaf'), {}, 'module.exports = 1;');
+				if (hoisted) {
+					// Only the expanded pnpm list entry names this production dependency.
+					fs.writeFileSync(path.join(cwd, 'pnpm-workspace.yaml'),
+						'nodeLinker: hoisted\npackageExtensions:\n  "shared@1":\n    dependencies:\n      leaf: "file:../leaf"\n');
+				}
+				execSync('pnpm install --offline --ignore-scripts --config.store-dir=../store', { cwd });
+				const options = { cwd, packageManager: PackageManager.Pnpm };
+				for (const name of ['first', 'second']) {
+					const files = await listFiles({ ...options, packagedDependencies: [name] });
+					assert.deepStrictEqual(files.filter(f => f.endsWith('index.js')).sort(), [
+						'index.js', `node_modules/${name}/index.js`, 'node_modules/leaf/index.js', 'node_modules/shared/index.js',
+					].sort());
+				}
+				// Some pnpm 11 releases hoist both file: references to the same
+				// version. Match what Node actually loads from this installation.
+				const installed = execFileSync(process.execPath, ['index.js'], { cwd, encoding: 'utf8' }).trim();
+				assert.strictEqual((await runPackage()).stdout, installed);
+			});
+
+			it(`packages a workspace cycle, installed optional dependency and filtered assets (${linker})`, async () => {
+				fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), `packages: ['packages/*']\nnodeLinker: ${linker}\n`);
+				const member = (name: string) => path.join(root, 'packages', name);
+				writePackage(cwd, {
+					publisher: 'test', dependencies: { a: 'workspace:*', b: 'workspace:*' },
+					optionalDependencies: { optional: 'workspace:*' }, devDependencies: { dev: 'workspace:*' },
+					files: ['index.js', 'node_modules/**', '!node_modules/a/skip.js'],
+				}, `console.log(require('a') === require('b'), require('optional'));`);
+				for (const name of ['a', 'b']) {
+					writePackage(member(name), { dependencies: { '@scope/shared': 'workspace:*' } }, `module.exports = require('@scope/shared');`);
+				}
+				fs.writeFileSync(path.join(member('a'), 'skip.js'), '');
+				writePackage(member('shared'), { name: '@scope/shared', dependencies: { a: 'workspace:*' } }, `require('a');`);
+				writePackage(member('optional'), {}, 'module.exports = 42;');
+				writePackage(member('dev'), {});
+				writePackage(member('empty'), {});
+				execSync('pnpm install --offline --ignore-scripts --config.store-dir=store', { cwd: root });
+
+				const expected = ['index.js', 'package.json', ...['a', 'b', '@scope/shared', 'optional'].flatMap(name =>
+					[`node_modules/${name}/index.js`, `node_modules/${name}/package.json`])].sort();
+				assert.deepStrictEqual((await list({ cwd })).sort(), expected);
+				assert.deepStrictEqual((await listFiles({ cwd, packageManager: PackageManager.Pnpm, packagedDependencies: ['optional'] })).sort(),
+					['index.js', 'node_modules/optional/index.js', 'node_modules/optional/package.json', 'package.json']);
+				assert.deepStrictEqual(await list({ cwd: member('empty') }), ['package.json']);
+				const { files, stdout } = await runPackage();
+				assert.deepStrictEqual(files, expected);
+				assert.strictEqual(stdout, 'true 42');
+			});
+		}
+	});
+
+	it('uses pnpm list for packageExtensions and overrides but resolves the actual hoisted files', async () => {
+		const modules = path.join(cwd, 'node_modules');
+		writePackage(cwd, { dependencies: { lib: '*' }, devDependencies: { removed: '*' } });
+		writePackage(path.join(modules, 'lib'), { dependencies: { removed: '*' } });
+		writePackage(path.join(modules, 'removed'), {});
+		writePackage(path.join(modules, 'injected'), {});
+		fs.writeFileSync(path.join(modules, '.modules.yaml'), 'nodeLinker: hoisted');
+		const env = fakePnpm(root, `
+			require('assert').deepStrictEqual(process.argv.slice(2), ['list', '--prod', '--json', '--depth=99999']);
+			const injected = { version: '1.0.0', path: '.pnpm/injected@1/node_modules/injected' };
+			const lib = { version: '1.0.0', path: '.pnpm/lib@1/node_modules/lib', dependencies: { injected } };
+			console.log(JSON.stringify([{ path: process.cwd(), dependencies: { lib } }]));
+		`);
+		const { stdout } = await runVsce(cwd, ['ls'], env);
+		assert.deepStrictEqual(stdout.trim().split(/\r?\n/).sort(), [
+			'node_modules/injected/package.json', 'node_modules/lib/package.json', 'package.json',
+		]);
+	});
+
+	it('does not hoist a transitive dependency over a missing optional dependency', async () => {
+		const modules = path.join(cwd, 'node_modules');
+		writePackage(cwd, { dependencies: { lib: '*' }, optionalDependencies: { opt: '*' } });
+		writePackage(path.join(modules, 'lib'), { dependencies: { opt: '*' } });
+		writePackage(path.join(modules, 'lib', 'node_modules', 'opt'), {});
+		assert.deepStrictEqual((await list({ cwd, usePnpm: true })).sort(), [
+			'node_modules/lib/node_modules/opt/package.json', 'node_modules/lib/package.json', 'package.json',
+		]);
+	});
+
+	it('distinguishes overrides removing direct and linked dependencies from a stale install', async () => {
+		writePackage(cwd, { dependencies: { lib: 'workspace:*', removed: '*' } });
+		const lib = path.join(root, 'packages', 'lib');
+		writePackage(lib, { name: '@scope/lib', dependencies: { '@scope/removed': '^1.2.0' } });
+		link(path.join(cwd, 'node_modules'), 'lib', lib);
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		const lockfile = path.join(root, 'pnpm-lock.yaml');
+		fs.writeFileSync(lockfile, "overrides:\n  removed: '-'\n  '@scope/lib@1>@scope/removed@>=1': '-'\n");
+		assert.deepStrictEqual((await list({ cwd })).sort(), ['node_modules/lib/package.json', 'package.json']);
+
+		for (const selector of ['other>@scope/removed', '@scope/lib@2>@scope/removed', '@scope/removed@2']) {
+			fs.writeFileSync(lockfile, `overrides:\n  removed: '-'\n  '${selector}': '-'\n`);
+			await assert.rejects(list({ cwd }), /Missing dependency '@scope\/removed'/, selector);
+		}
+	});
+
+	it('rejects an alias cycle that would load a second instance of the same package', async () => {
+		const lib = path.join(root, 'lib');
+		const child = path.join(root, 'child');
+		writePackage(cwd, { dependencies: { alias: 'npm:lib@1' } });
+		writePackage(lib, { dependencies: { child: '*' } });
+		writePackage(child, { dependencies: { lib: '*' } });
+		link(path.join(cwd, 'node_modules'), 'alias', lib);
+		link(path.join(lib, 'node_modules'), 'child', child);
+		link(path.join(child, 'node_modules'), 'lib', lib);
+		await assert.rejects(list({ cwd, usePnpm: true }), /circular dependency 'lib'.*Bundle/);
+	});
+
+	it('packages only selected workspace dependencies, including hoisted and optional dependencies', async () => {
+		const lib = path.join(root, 'packages', 'lib');
+		const modules = path.join(root, 'node_modules');
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		writePackage(cwd, { dependencies: { '@scope/lib': 'workspace:*', other: '*' } });
+		writePackage(lib, {
+			name: '@scope/lib', dependencies: { shared: '*' }, devDependencies: { dev: '*' },
+			optionalDependencies: { available: '*', unavailable: '*' },
+		});
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), 'node_modules/@scope/lib/ignore/**\n');
+		fs.mkdirSync(path.join(lib, 'ignore'));
+		fs.writeFileSync(path.join(lib, 'ignore', 'debug.txt'), '');
+		link(path.join(cwd, 'node_modules'), '@scope/lib', lib);
+		for (const name of ['dev', 'available', 'unrelated']) {
+			writePackage(path.join(modules, name), {});
+		}
+		writePackage(path.join(modules, 'shared'), { peerDependencies: {} });
+		writePackage(path.join(modules, 'other'), { dependencies: { shared: '*' } });
+		const selected = ['node_modules/@scope/lib/package.json', 'node_modules/available/package.json', 'node_modules/shared/package.json', 'package.json'];
+		const options = { cwd, packageManager: PackageManager.Pnpm };
+		assert.deepStrictEqual((await list({ cwd })).sort(), [...selected, 'node_modules/other/package.json'].sort());
+		assert.deepStrictEqual((await listFiles({ ...options, packagedDependencies: ['@scope/lib'] })).sort(), selected);
+		assert.deepStrictEqual(await listFiles({ ...options, packagedDependencies: [] }), ['package.json']);
+		await assert.rejects(listFiles({ ...options, packagedDependencies: ['dev'] }), /Could not find dependency: dev/);
+	});
+
+	it('preserves the supplied extension path while resolving workspace files from disk', async () => {
+		const lib = path.join(root, 'packages', 'lib');
+		writePackage(cwd, { dependencies: { lib: 'workspace:*' } });
+		writePackage(lib, {});
+		link(path.join(cwd, 'node_modules'), 'lib', lib);
+		link(root, 'alias', cwd);
+		const alias = path.relative(process.cwd(), path.join(root, 'alias'));
+		const options = { cwd: alias, packageManager: PackageManager.Pnpm };
+		const entries = await listFileEntries(options);
+		assert.deepStrictEqual(entries.map(f => f.path).sort(), (await listFiles(options)).sort());
+		assert.strictEqual(entries.find(f => f.path === 'package.json')?.localPath, path.join(alias, 'package.json'));
+		assert.strictEqual(entries.find(f => f.path === 'node_modules/lib/package.json')?.localPath, fs.realpathSync.native(path.join(lib, 'package.json')));
+	});
+
+	it('does not crawl other workspace installs when packaging the workspace root', async () => {
+		writePackage(root, {});
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		writePackage(cwd, { devDependencies: { dev: '*' } });
+		const dev = path.join(root, 'node_modules', '.pnpm', 'dev@1', 'node_modules', 'dev');
+		writePackage(dev, {});
+		link(path.join(cwd, 'node_modules'), 'dev', dev);
+		const files = ['package.json', 'packages/extension/package.json'];
+		for (const options of [{}, { dependencies: false }, { followSymlinks: true }]) {
+			assert.deepStrictEqual((await list({ cwd: root, ...options })).sort(), files);
+		}
+		assert.deepStrictEqual((await listFiles({ cwd: root, packageManager: PackageManager.None })).sort(), files);
+	});
+
+	it('keeps custom pnpm stores out of bundled extensions, even with glob characters in their names', async () => {
+		writePackage(cwd, {});
+		fs.mkdirSync(path.join(cwd, 'node_modules'));
+		fs.writeFileSync(path.join(cwd, 'node_modules', '.modules.yaml'), 'storeDir: ../store [local]\nvirtualStoreDir: ../virtual\n');
+		writePackage(path.join(cwd, 'store [local]'), {});
+		writePackage(path.join(cwd, 'store l'), {});
+		writePackage(path.join(cwd, 'virtual'), {});
+		assert.deepStrictEqual((await list({ cwd, dependencies: false })).sort(), ['package.json', 'store l/package.json']);
+	});
+
+	it('excludes stores inside the extension configured at the workspace root', async () => {
+		writePackage(cwd, {});
+		fs.writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]');
+		const modules = path.join(root, 'node_modules');
+		fs.mkdirSync(modules);
+		link(root, 'extension-link', cwd);
+		fs.mkdirSync(path.join(cwd, 'cache', 'v11'), { recursive: true });
+		fs.writeFileSync(path.join(cwd, 'cache', 'v11', 'index.db'), '');
+		fs.mkdirSync(path.join(cwd, 'virtual'));
+		fs.writeFileSync(path.join(cwd, 'virtual', 'lock.yaml'), '');
+		for (const dir of [cwd, path.join(root, 'extension-link')]) {
+			fs.writeFileSync(path.join(modules, '.modules.yaml'), JSON.stringify({
+				storeDir: path.join(dir, 'cache', 'v11'),
+				virtualStoreDir: '../packages/extension/virtual',
+			}));
+			assert.deepStrictEqual(await listFiles({ cwd, packageManager: PackageManager.None }), ['package.json']);
+		}
+	});
+
+	it('rejects missing required packages and invalid names but honors --no-dependencies', async () => {
+		writePackage(cwd, { dependencies: { 'not-installed': '*' } });
+		fs.writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), '');
+		await assert.rejects(list({ cwd }), /Missing dependency 'not-installed'.*pnpm install/);
+		assert.deepStrictEqual(await list({ cwd, dependencies: false }), ['package.json']);
+		assert.deepStrictEqual(await listFiles({ cwd, packageManager: PackageManager.None }), ['package.json']);
+		writePackage(cwd, { dependencies: { '../outside': '*' } });
+		await assert.rejects(list({ cwd }), /Invalid dependency name/);
 	});
 });
 
-describe('pnpm list fixtures', () => {
-	// Captured with src/test/fixtures/pnpm/capture.sh from pnpm 11.28.8 and 12.15.0.
-	const read = (version: string, name: string): TestDependency[] =>
-		JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'pnpm', version, `${name}.json`), 'utf8'));
-	const noWarnings = (message: string) => assert.fail(message);
+describe('pnpm dependency layout', () => {
+	const pkg = (realPath: string): InstalledPackage => ({ realPath, dependencies: new Map(), missing: new Set() });
 
-	// Where each package goes in the extension, and which version. This is the tree npm installs for
-	// the same extension, except for `ms`: npm links `file:` dependencies and doesn't install their
-	// dependencies, so npm-based packaging would miss it.
-	const extension: [string, string | undefined][] = [
-		['', undefined],
-		['node_modules/@vscode/l10n', '0.0.18'],
-		['node_modules/chalk', '4.1.2'],
-		['node_modules/es5-ext', '0.10.64'],
-		['node_modules/lib', undefined],
-		['node_modules/strip-ansi', '7.1.0'],
-		['node_modules/wrap-ansi', '7.0.0'],
-		['node_modules/ansi-styles', '4.3.0'],
-		['node_modules/supports-color', '7.2.0'],
-		['node_modules/es6-iterator', '2.0.3'],
-		['node_modules/es6-symbol', '3.1.4'],
-		['node_modules/esniff', '2.0.1'],
-		['node_modules/next-tick', '1.1.0'],
-		['node_modules/ms', '2.1.3'],
-		['node_modules/ansi-regex', '6.4.0'],
-		['node_modules/string-width', '4.2.3'],
-		['node_modules/wrap-ansi/node_modules/strip-ansi', '6.0.1'],
-		['node_modules/color-convert', '2.0.1'],
-		['node_modules/has-flag', '4.0.0'],
-		['node_modules/d', '1.0.2'],
-		['node_modules/ext', '1.7.0'],
-		['node_modules/event-emitter', '0.3.5'],
-		['node_modules/type', '2.7.3'],
-		['node_modules/emoji-regex', '8.0.0'],
-		['node_modules/is-fullwidth-code-point', '3.0.0'],
-		['node_modules/string-width/node_modules/strip-ansi', '6.0.1'],
-		['node_modules/wrap-ansi/node_modules/ansi-regex', '5.0.1'],
-		['node_modules/color-name', '1.1.4'],
-		['node_modules/string-width/node_modules/ansi-regex', '5.0.1'],
-	];
+	it('does not shadow the version an already placed package resolves', () => {
+		const graph = ['root', 'a', 'b@1', 'b@2', 'n@1', 'n@2', 'p@1', 'p@2'].map(pkg);
+		const [root, a, b1, b2, n1, n2, p1, p2] = graph;
+		root.dependencies.set('a', a).set('b', b2).set('n', n1).set('p', p2);
+		a.dependencies.set('b', b1);
+		b1.dependencies.set('n', n1).set('p', p1);
+		p1.dependencies.set('n', n2);
+		const packages = layoutPnpmPackages(graph, 'ext');
+		assert.strictEqual(packages.find(p => p.source === n2)?.packagedPath, path.join('ext', 'node_modules/a/node_modules/p/node_modules/n'));
+	});
 
-	function withVersions(fixture: TestDependency[], result: { localPath: string; path: string }[]) {
-		const versions = new Map<string, string>();
-		const collect = (dependency: TestDependency) => {
-			for (const child of Object.values(dependency.dependencies ?? {})) {
-				if (!/^(link|file):/.test(child.version!)) {
-					versions.set(child.path, child.version!);
+	it('keeps the most widely used version at the root unless the extension selects another', () => {
+		const [root, a, b, c, x1, x2] = ['root', 'a', 'b', 'c', 'x@1', 'x@2'].map(pkg);
+		root.dependencies.set('a', a).set('b', b).set('c', c);
+		a.dependencies.set('x', x1);
+		b.dependencies.set('x', x2);
+		c.dependencies.set('x', x2);
+		const layout = () => layoutPnpmPackages([root, a, b, c, x1, x2], 'ext')
+			.filter(p => path.basename(p.packagedPath) === 'x')
+			.map(p => `${p.packagedPath.replace(/\\/g, '/')} <- ${p.source.realPath}`).sort();
+		assert.deepStrictEqual(layout(), ['ext/node_modules/a/node_modules/x <- x@1', 'ext/node_modules/x <- x@2']);
+		root.dependencies.set('x', x1);
+		assert.deepStrictEqual(layout(), [
+			'ext/node_modules/b/node_modules/x <- x@2',
+			'ext/node_modules/c/node_modules/x <- x@2',
+			'ext/node_modules/x <- x@1',
+		]);
+	});
+
+	it('rejects a cycle that would shadow an earlier version instead of emitting a broken tree', () => {
+		const [root, a1, b1, a2, b2] = ['root', 'a@1', 'b@1', 'a@2', 'b@2'].map(pkg);
+		root.dependencies.set('a', a1).set('b', b2);
+		a1.dependencies.set('b', b1);
+		b1.dependencies.set('a', a2);
+		a2.dependencies.set('b', b2);
+		b2.dependencies.set('a', a1);
+		assert.throws(() => layoutPnpmPackages([root, a1, b1, a2, b2], 'ext'), /circular dependency.*Bundle/);
+	});
+
+	it('preserves Node resolution for every dependency in 500 generated graphs', () => {
+		let seed = 42;
+		const random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 2 ** 32;
+		const names = ['a', 'b', 'c', 'd', 'e', 'f'];
+		for (let run = 0; run < 500; run++) {
+			const graph = [{ ...pkg('root'), level: -1, version: 0 }];
+			// Pairs can form cycles within a version. Edges to later pairs can
+			// pick any version, so conflicts never require a symlink to close a cycle.
+			const versions = names.map((name, i) => [0, 1, 2].map(version => ({
+				...pkg(`${name}@${version}`), level: Math.floor(i / 2), version,
+			})));
+			for (const parent of graph) {
+				for (const [i, name] of names.entries()) {
+					const level = Math.floor(i / 2);
+					if (level < parent.level || random() >= 0.4) {
+						continue;
+					}
+					const child = versions[i][level === parent.level ? parent.version : Math.floor(random() * 3)];
+					parent.dependencies.set(name, child);
+					if (!graph.includes(child)) {
+						graph.push(child);
+					}
 				}
-				collect(child);
 			}
-		};
-		collect(fixture[0]);
-		return result.map(({ path, localPath }): [string, string | undefined] => [path, versions.get(localPath)]);
-	}
-
-	for (const version of ['11', '12']) {
-		describe(`pnpm ${version}`, () => {
-			for (const layout of ['workspace-hoisted', 'workspace-isolated', 'standalone-hoisted', 'standalone-isolated']) {
-				it(`places the dependencies of a project like npm (${layout})`, () => {
-					const fixture = read(version, layout);
-					const result = getPnpmDependencyPaths(fixture, undefined, noWarnings);
-
-					assert.deepStrictEqual(withVersions(fixture, result), extension);
-					assert.strictEqual(result[0].localPath, fixture[0].path);
-					const lib = result.find(({ path }) => path === 'node_modules/lib')!.localPath;
-					assert.ok(layout.startsWith('workspace') ? lib.endsWith(`/${layout}/lib`) : lib.endsWith('/node_modules/lib'), lib);
-				});
+			const packages = layoutPnpmPackages(graph, 'ext');
+			const placed = new Map(packages.map(p => [p.packagedPath, p.source]));
+			assert.strictEqual(placed.size, packages.length, `duplicate destination in graph ${run}`);
+			for (const [location, source] of placed) {
+				for (const [name, expected] of source.dependencies) {
+					let actual: InstalledPackage | undefined;
+					for (let dir = location; dir !== '.'; dir = path.dirname(dir)) {
+						actual = placed.get(path.join(dir, 'node_modules', name));
+						if (actual) {
+							break;
+						}
+					}
+					assert.strictEqual(actual, expected, `graph ${run}: ${name} from ${location} should resolve ${expected.realPath}`);
+				}
 			}
-
-			for (const fixture of ['standalone-no-dependencies', 'workspace-hoisted-no-dependencies', 'workspace-isolated-no-dependencies']) {
-				it(`supports a project without dependencies (${fixture})`, () => {
-					const [root] = read(version, fixture);
-					assert.deepStrictEqual(getPnpmDependencyPaths([root], undefined, noWarnings), [{ localPath: root.path, path: '' }]);
-				});
-			}
-
-			it('selects packaged dependencies', () => {
-				const fixture = read(version, 'packaged-dependencies');
-
-				// The fixture's manifest has `"vsce": { "dependencyEntryPoints": ["which"] }`.
-				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, ['which'], noWarnings)), [
-					['', undefined],
-					['node_modules/which', '1.3.1'],
-					['node_modules/isexe', '2.0.0'],
-				]);
-				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, ['isexe'], noWarnings)), [
-					['', undefined],
-					['node_modules/isexe', '1.0.0'],
-				]);
-				assert.deepStrictEqual(withVersions(fixture, getPnpmDependencyPaths(fixture, undefined, noWarnings)), [
-					['', undefined],
-					['node_modules/isexe', '1.0.0'],
-					['node_modules/which', '1.3.1'],
-					['node_modules/which/node_modules/isexe', '2.0.0'],
-				]);
-				assert.throws(() => getPnpmDependencyPaths(fixture, ['missing']), /Could not find dependency: missing/);
-			});
-		});
-	}
-
-	it('gives the same result for pnpm 11 and pnpm 12', () => {
-		for (const name of fs.readdirSync(path.join(__dirname, 'fixtures', 'pnpm', '11'))) {
-			const fixture = name.replace(/\.json$/, '');
-			assert.deepStrictEqual(getPnpmDependencyPaths(read('12', fixture)), getPnpmDependencyPaths(read('11', fixture)), fixture);
 		}
 	});
 });
 
 describe('pnpm command', () => {
-	const pnpmListArgs = ['list', '--prod', '--json', '--depth', 'Infinity', '--filter', '.'];
+	const pnpmListArgs = ['--filter', '.', 'list', '--prod', '--json', '--depth=99999'];
 	const windows = (files: string[], env: NodeJS.ProcessEnv = {}) => ({
 		platform: 'win32' as const,
 		env: { Path: 'C:\\Program Files\\nodejs;C:\\tools', PATHEXT: '.COM;.EXE;.BAT;.CMD', ...env },
@@ -513,7 +658,7 @@ describe('pnpm command', () => {
 
 	it('runs a pnpm.cmd shim through cmd.exe with a quoted command line on Windows', () => {
 		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, windows(['C:\\Program Files\\nodejs\\pnpm.cmd'])), {
-			command: '"C:\\Program Files\\nodejs\\pnpm.cmd" list --prod --json --depth Infinity --filter .',
+			command: '"C:\\Program Files\\nodejs\\pnpm.cmd" --filter . list --prod --json --depth=99999',
 			args: [],
 			shell: true,
 		});
@@ -566,7 +711,7 @@ describe('pnpm command', () => {
 
 	it('ignores an extensionless npm_execpath on Windows', () => {
 		const context = windows(['C:\\tools\\pnpm.cmd'], { npm_execpath: 'C:\\tools\\pnpm' });
-		assert.strictEqual(getPnpmCommand(pnpmListArgs, context)?.command, '"C:\\tools\\pnpm.cmd" list --prod --json --depth Infinity --filter .');
+		assert.strictEqual(getPnpmCommand(pnpmListArgs, context)?.command, '"C:\\tools\\pnpm.cmd" --filter . list --prod --json --depth=99999');
 	});
 
 	it('ignores npm_execpath when it is not pnpm', () => {
@@ -576,7 +721,7 @@ describe('pnpm command', () => {
 
 	it('falls back to corepack.cmd without a download prompt on Windows', () => {
 		assert.deepStrictEqual(getPnpmCommand(pnpmListArgs, windows(['C:\\Program Files\\nodejs\\corepack.cmd'])), {
-			command: '"C:\\Program Files\\nodejs\\corepack.cmd" pnpm list --prod --json --depth Infinity --filter .',
+			command: '"C:\\Program Files\\nodejs\\corepack.cmd" pnpm --filter . list --prod --json --depth=99999',
 			args: [],
 			shell: true,
 			env: { COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' },
@@ -626,68 +771,6 @@ describe('pnpm command', () => {
 	});
 });
 
-describe('detectPnpm', () => {
-	let root: string;
-
-	beforeEach(async () => {
-		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-detect-pnpm-'));
-	});
-
-	afterEach(async () => {
-		await fs.promises.rm(root, { recursive: true, force: true });
-	});
-
-	async function create(files: string[]): Promise<void> {
-		for (const file of files) {
-			const filePath = path.join(root, file);
-			await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-			await fs.promises.writeFile(filePath, file.endsWith('package.json') ? '{}' : '');
-		}
-	}
-
-	it('detects pnpm-lock.yaml in the current folder', async () => {
-		await create(['ext/package.json', 'ext/pnpm-lock.yaml']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), true);
-	});
-
-	it('detects the workspace root of a workspace member', async () => {
-		await create(['pnpm-workspace.yaml', 'pnpm-lock.yaml', 'extensions/ext/package.json']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'extensions', 'ext')), true);
-	});
-
-	it('detects a workspace root that has no lockfile yet', async () => {
-		await create(['pnpm-workspace.yaml', 'extensions/ext/package.json']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'extensions', 'ext')), true);
-	});
-
-	it('detects a pnpm-lock.yaml in a parent folder', async () => {
-		await create(['pnpm-lock.yaml', 'a/b/ext/package.json']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'a', 'b', 'ext')), true);
-	});
-
-	it('works with relative paths', async () => {
-		await create(['pnpm-workspace.yaml', 'ext/package.json']);
-		assert.strictEqual(await detectPnpm(path.relative(process.cwd(), path.join(root, 'ext'))), true);
-	});
-
-	for (const lockfile of ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock']) {
-		it(`stops at a nearer ${lockfile}`, async () => {
-			await create(['pnpm-workspace.yaml', 'pnpm-lock.yaml', `ext/${lockfile}`, 'ext/package.json']);
-			assert.strictEqual(await detectPnpm(path.join(root, 'ext')), false);
-		});
-	}
-
-	it('prefers pnpm files over other lockfiles in the same folder', async () => {
-		await create(['ext/package-lock.json', 'ext/pnpm-lock.yaml']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), true);
-	});
-
-	it('returns false when there are no pnpm files', async () => {
-		await create(['ext/package.json']);
-		assert.strictEqual(await detectPnpm(path.join(root, 'ext')), false);
-	});
-});
-
 describe('pnpm packaging', function () {
 	this.timeout(120000);
 	let root: string;
@@ -696,7 +779,7 @@ describe('pnpm packaging', function () {
 		if (!process.env['VSCE_TEST_REQUIRE_PNPM'] && !getPnpmCommand(['--version'])) {
 			this.skip();
 		}
-		root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-pnpm-'));
+		root = await fs.promises.mkdtemp(path.join(tmpdir(), 'vsce-pnpm-'));
 	});
 
 	afterEach(async () => {
@@ -767,9 +850,9 @@ describe('pnpm packaging', function () {
 				'package.json <- ext/package.json',
 			];
 
-			assert.deepStrictEqual(describe(await listFileEntries({ cwd, usePnpm: true })), expected);
-			assert.deepStrictEqual(describe(await listFileEntries({ cwd })), expected, 'detects pnpm from the workspace root');
-			const selected = await listPackageFiles({ cwd, packageManager: PackageManager.Pnpm, packagedDependencies: ['optional'] });
+			assert.deepStrictEqual(describe(await listEntries({ cwd, usePnpm: true })), expected);
+			assert.deepStrictEqual(describe(await listEntries({ cwd })), expected, 'detects pnpm from the workspace root');
+			const selected = await listFileEntries({ cwd, packageManager: PackageManager.Pnpm, packagedDependencies: ['optional'] });
 			assert.deepStrictEqual(selected.map(file => file.path).sort(), [
 				'index.js', 'node_modules/optional/index.js', 'node_modules/optional/package.json', 'package.json',
 			]);
@@ -783,7 +866,7 @@ describe('pnpm packaging', function () {
 
 describe('pnpm options', () => {
 	it('uses the invoking pnpm for vscode:prepublish even if PATH points elsewhere', async () => {
-		const cwd = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vsce-prepublish-'));
+		const cwd = await fs.promises.mkdtemp(path.join(tmpdir(), 'vsce-prepublish-'));
 		const previous = process.env.npm_execpath;
 		try {
 			const entry = path.join(cwd, 'pnpm.cjs');
@@ -817,8 +900,8 @@ describe('pnpm options', () => {
 
 	it('rejects using yarn and pnpm together', async () => {
 		const cwd = path.join(__dirname, 'fixtures', 'uuid');
-		await assert.rejects(listFileEntries({ cwd, useYarn: true, usePnpm: true }), /Cannot use both yarn and pnpm/);
+		await assert.rejects(listEntries({ cwd, useYarn: true, usePnpm: true }), /Cannot use both pnpm and Yarn/);
 		const manifest = { name: 'a', version: '1.0.0', publisher: 'p', engines: { vscode: '*' }, scripts: { 'vscode:prepublish': 'x' } };
-		await assert.rejects(prepublish(cwd, manifest, { useYarn: true, usePnpm: true }), /Cannot use both yarn and pnpm/);
+		await assert.rejects(prepublish(cwd, manifest, { useYarn: true, usePnpm: true }), /Cannot use both pnpm and Yarn/);
 	});
 });

@@ -64,17 +64,17 @@ Supported package managers:
 
 - `npm >=6`
 - `yarn >=1 <2`
-- `pnpm >=11`
+- `pnpm` with an isolated or hoisted `node_modules` installation
 
-### pnpm
+### Packaging a pnpm extension
 
-Run `vsce package --pnpm` from the extension folder. `vsce ls` and `vsce publish` also accept `--pnpm`. To make this the default, set `"vsce": { "pnpm": true }` in `package.json`.
+Run `pnpm install` first, then run `vsce ls`, `vsce package` or `vsce publish` from the extension directory. `vsce` detects pnpm from the `packageManager` field, `pnpm-lock.yaml`, the installed pnpm metadata or a `pnpm-workspace.yaml` in the project or a parent directory. Use `--pnpm` (or `"vsce": { "pnpm": true }`) to select it explicitly, or `--no-pnpm` to disable detection. The existing `--yarn` and `--no-yarn` flags still select Yarn and npm respectively.
 
-If you don't specify a package manager, the CLI checks for Yarn in the extension folder first. It then looks for `pnpm-workspace.yaml` or `pnpm-lock.yaml` in that folder and its parents. A nearer `package-lock.json`, `npm-shrinkwrap.json` or `yarn.lock` stops the search.
+`vsce` packages installed production dependencies, including linked workspace packages, as regular files under `node_modules`. You don't need `--follow-symlinks` or `shamefully-hoist`. Use the paths shown by `vsce ls` in `.vscodeignore` or `package.json`'s `files` list, not paths inside the pnpm store. If you bundle all dependencies, use `--no-dependencies`. This still runs `pnpm run vscode:prepublish` when the script is defined.
 
-vsce uses the pnpm that started it, then `pnpm` on `PATH`, then `corepack pnpm`. It runs `vscode:prepublish` with pnpm and packages installed production dependencies, including optional ones. Both isolated and hoisted installs work. The VSIX contains a regular `node_modules` tree, with nested copies where versions conflict.
+For `pnpm list` and `vscode:prepublish`, `vsce` uses the pnpm that started it, then `pnpm` on `PATH`, then `corepack pnpm`. The production graph includes `packageExtensions` and overrides. A cycle that refers back to a package under a different alias can require symlinks to preserve module identity. If `vsce` reports such a cycle, bundle the extension instead.
 
-The listing API defaults to npm. For pnpm workspaces, use `listFileEntries` rather than assuming each file lives under the extension folder:
+In the API, use `PackageManager.Pnpm` for `listFiles` or `listFileEntries` (both default to npm), or `usePnpm: true` for `createVSIX` and `publish`.
 
 ```ts
 import { listFileEntries, PackageManager } from '@vscode/vsce';
@@ -154,4 +154,4 @@ Tests can be executed with:
 $ npm test
 ```
 
-> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. The pnpm tests that run [pnpm](https://pnpm.io/installation) are skipped when it isn't installed; set `VSCE_TEST_REQUIRE_PNPM=1` to make them fail instead.
+> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. Install [pnpm](https://pnpm.io/installation) to also run the offline installation tests. CI sets `VSCE_TEST_REQUIRE_PNPM=1` to require them.

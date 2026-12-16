@@ -63,9 +63,8 @@ export interface IPublishOptions {
 	 * Should use Yarn instead of NPM.
 	 */
 	readonly useYarn?: boolean;
-
 	/**
-	 * Should use pnpm instead of npm.
+	 * Use pnpm for scripts and production dependencies.
 	 */
 	readonly usePnpm?: boolean;
 	readonly dependencyEntryPoints?: string[];

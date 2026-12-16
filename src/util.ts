@@ -233,8 +233,12 @@ export function patchOptionsWithManifest(options: any, manifest: ManifestPackage
 		return;
 	}
 
+	const managerSpecified = options.useYarn !== undefined || options.usePnpm !== undefined;
 	for (const key of Object.keys(manifest.vsce)) {
 		const optionsKey = key === 'yarn' ? 'useYarn' : key === 'pnpm' ? 'usePnpm' : key;
+		if (managerSpecified && (optionsKey === 'useYarn' || optionsKey === 'usePnpm')) {
+			continue;
+		}
 
 		if (options[optionsKey] === undefined) {
 			options[optionsKey] = manifest.vsce[key];

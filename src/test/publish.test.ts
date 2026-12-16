@@ -12,6 +12,8 @@ import { getBasicHandler } from 'azure-devops-node-api/WebApi';
 import { ManifestPublish } from '../manifest';
 import { pack } from '../package';
 import { publish, publishToGallery } from '../publish';
+import { readZip } from '../zip';
+import { fakePnpm, runVsce } from './cli';
 import * as util from '../util';
 
 describe('publish', function () {
@@ -344,6 +346,48 @@ describe('publishToGallery against a fake Marketplace', function () {
 		marketplace.published.some(p => p.version === '1.0.0' && p.targetPlatform === target);
 	const acceptedEarlier = (description = 'pub.ext v1.0.0') =>
 		logs.messages.includes(`info: An earlier attempt to publish '${description}' was accepted by the Marketplace.`);
+
+	it('publishes a pnpm extension from source and runs pnpm prepublish even for a bundled extension', async () => {
+		const cwd = path.join(directory, 'pnpm project');
+		fs.mkdirSync(cwd);
+		const pnpm = fakePnpm(directory, `
+			require('assert').deepStrictEqual(process.argv.slice(2), ['run', 'vscode:prepublish']);
+			require('fs').appendFileSync('extension.js', 'built\\n');
+		`);
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+			name: 'ext', publisher: 'pub', version: '1.0.0', engines: { vscode: '*' },
+			main: './extension.js', activationEvents: [], repository: 'https://github.com/example/ext',
+			scripts: { 'vscode:prepublish': 'exit 1' }, dependencies: { library: '1.0.0' },
+		}));
+		fs.writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), '');
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), '');
+		const modules = path.join(cwd, 'node_modules');
+		const library = path.join(modules, '.pnpm', 'library@1.0.0', 'node_modules', 'library');
+		fs.mkdirSync(library, { recursive: true });
+		fs.writeFileSync(path.join(library, 'package.json'), '{"name":"library","version":"1.0.0"}');
+		fs.symlinkSync(library, path.join(modules, 'library'), 'junction');
+
+		const env = {
+			...pnpm,
+			VSCE_MARKETPLACE_URL: marketplace.url,
+			VSCE_STORE: 'file',
+		};
+		marketplace.extensionExists = false;
+		marketplace.published.length = 0;
+		for (const bundled of [false, true]) {
+			const args = bundled ? ['--pnpm', '--no-dependencies', '--target', 'linux-x64'] : [];
+			marketplace.uploading = { version: '1.0.0', targetPlatform: bundled ? 'linux-x64' : undefined };
+			await runVsce(cwd, ['publish', '--pat', 'fake-token', '--skip-license', ...args], env);
+			const upload = marketplace.uploads.at(-1)!;
+			assert.strictEqual(upload.kind, bundled ? 'update' : 'create');
+			const file = path.join(directory, 'uploaded.vsix');
+			fs.writeFileSync(file, upload.body);
+			const entries = await readZip(file, name => name.startsWith('extension/'));
+			assert.strictEqual(entries.get('extension/extension.js')?.toString(), 'built\n'.repeat(bundled ? 2 : 1));
+			assert.strictEqual(entries.has('extension/node_modules/library/package.json'), !bundled);
+			assert.ok(![...entries.keys()].some(name => name.includes('.pnpm') || name.endsWith('pnpm-lock.yaml')));
+		}
+	});
 
 	describe('updating an existing extension', () => {
 		it('uploads the whole package once', async () => {
