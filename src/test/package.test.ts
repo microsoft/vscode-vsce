@@ -3326,7 +3326,8 @@ describe('MarkdownProcessor', () => {
 			['packages\\ext', 'packages/ext'],
 			['packages//ext', 'packages/ext'],
 			['other/../packages/ext', 'packages/ext'],
-			['packages/@scope/my ext', 'packages/@scope/my%20ext'],
+			['packages/@scope/my ext', 'packages/%40scope/my%20ext'],
+			["c# (new)/it's?/a$b", 'c%23%20%28new%29/it%27s%3F/a%24b'],
 			['', undefined],
 			['.', undefined],
 			['./', undefined],
@@ -3334,6 +3335,8 @@ describe('MarkdownProcessor', () => {
 			['..', undefined],
 			['../other', undefined],
 			['packages/../../other', undefined],
+			['/packages/../../other', undefined],
+			['\ud800', undefined],
 		];
 
 		for (const [directory, expected] of directories) {
@@ -3356,11 +3359,29 @@ describe('MarkdownProcessor', () => {
 			const actual = await processMarkdown(
 				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
 				{},
-				'[docs](../../docs/setup.md)'
+				'[docs](../../docs/setup.md) ![logo](../shared/logo.png)'
 			);
-			const href = /\((.*)\)/.exec(actual)![1];
 
-			assert.strictEqual(new URL(href).href, 'https://github.com/owner/mono/blob/HEAD/docs/setup.md');
+			assert.strictEqual(
+				actual,
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md) ' +
+				'![logo](https://github.com/owner/mono/raw/HEAD/clients/shared/logo.png)'
+			);
+		});
+
+		it('should resolve links starting with / against the repository root', async () => {
+			const actual = await processMarkdown(
+				{ url: 'https://github.com/owner/mono', directory: 'clients/vscode' },
+				{},
+				'![logo](/media/logo.png) <img src="/media/logo.png"> [docs](/docs/setup.md)'
+			);
+
+			assert.strictEqual(
+				actual,
+				'![logo](https://github.com/owner/mono/raw/HEAD/media/logo.png) ' +
+				'<img src="https://github.com/owner/mono/raw/HEAD/media/logo.png"> ' +
+				'[docs](https://github.com/owner/mono/blob/HEAD/docs/setup.md)'
+			);
 		});
 
 		it('should not apply the directory to explicit base URLs', async () => {
@@ -3376,16 +3397,21 @@ describe('MarkdownProcessor', () => {
 			);
 		});
 
-		it('should still infer the directory for the base URL that was not given', async () => {
+		it('should still apply the directory to links when only baseImagesUrl is given', async () => {
 			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
 			const imagesOnly = await processMarkdown(repository, { baseImagesUrl: 'https://example.com/i' });
-			const contentOnly = await processMarkdown(repository, { baseContentUrl: 'https://example.com/c' });
 
 			assert.strictEqual(
 				imagesOnly,
 				'![demo](https://example.com/i/media/demo.gif) <img src="https://example.com/i/media/hover.gif"> ' +
 				'[guide](https://github.com/owner/mono/blob/HEAD/clients/vscode/docs/guide.md) [#12](https://github.com/owner/mono/issues/12)'
 			);
+		});
+
+		it('should keep using baseContentUrl for images when only baseContentUrl is given', async () => {
+			const repository = { url: 'https://github.com/owner/mono', directory: 'clients/vscode' };
+			const contentOnly = await processMarkdown(repository, { baseContentUrl: 'https://example.com/c' });
+
 			assert.strictEqual(
 				contentOnly,
 				'![demo](https://example.com/c/media/demo.gif) <img src="https://example.com/c/media/hover.gif"> ' +
