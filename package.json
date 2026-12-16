@@ -88,6 +88,11 @@
 			"ts-node/register"
 		],
 		"watch-files": "src/**",
+		"watch-ignore": [
+			"node_modules",
+			".git",
+			"src/test/fixtures/vsce-test-*"
+		],
 		"spec": "src/test/**/*.ts"
 	},
 	"overrides": {
