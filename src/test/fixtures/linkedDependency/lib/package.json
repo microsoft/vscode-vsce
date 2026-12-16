@@ -1,0 +1,13 @@
+{
+	"name": "lib",
+	"version": "1.0.0",
+	"dependencies": {
+		"lib-dep": "*",
+		"lib-peer": "*",
+		"uses-dev": "*"
+	},
+	"devDependencies": {
+		"dev": "*",
+		"dev-needed": "*"
+	}
+}

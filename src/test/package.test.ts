@@ -558,6 +558,43 @@ describe('collect', function () {
 			});
 	});
 
+	it('should package production dependencies of linked npm packages', async () => {
+		const root = path.join(testDir, 'linkedDependency');
+		fs.cpSync(fixture('linkedDependency'), root, { recursive: true });
+
+		// The extension links `lib`, which links `lib-peer`, which links back to `lib`
+		for (const [link, target] of [
+			['extension/node_modules/lib', 'lib'],
+			['lib/node_modules/lib-peer', 'lib-peer'],
+			['lib-peer/node_modules/lib', 'lib'],
+		]) {
+			fs.mkdirSync(path.dirname(path.join(root, link)), { recursive: true });
+			fs.symlinkSync(path.join(root, target), path.join(root, link), 'junction');
+		}
+
+		const cwd = path.join(root, 'extension');
+		const manifest = await readManifest(cwd);
+
+		for (const followSymlinks of [false, true]) {
+			const files = (await collect(manifest, { cwd, followSymlinks })).map(f => f.path);
+
+			assert.ok(!files.some(f => f.includes('../')), files.join('\n'));
+			// `dev` and `dev-child` are only used by the devDependencies of `lib`. npm lists `regular-dev` as an
+			// extraneous package of `regular`, which isn't linked, so it is packaged as before.
+			assert.deepStrictEqual(files.filter(f => f.startsWith('extension/node_modules/')).sort(), [
+				'extension/node_modules/lib/node_modules/dev-needed-child/package.json',
+				'extension/node_modules/lib/node_modules/dev-needed/package.json',
+				'extension/node_modules/lib/node_modules/lib-dep-child/package.json',
+				'extension/node_modules/lib/node_modules/lib-dep/package.json',
+				'extension/node_modules/lib/node_modules/lib-peer/package.json',
+				'extension/node_modules/lib/node_modules/uses-dev/package.json',
+				'extension/node_modules/lib/package.json',
+				'extension/node_modules/regular/node_modules/regular-dev/package.json',
+				'extension/node_modules/regular/package.json',
+			]);
+		}
+	});
+
 	it('should ignore **/.vsixmanifest', () => {
 		const cwd = fixture('vsixmanifest');
 
@@ -812,6 +849,109 @@ describe('collect', function () {
 		const cwd = fixture('secrets');
 		const ignoreFile = path.join(cwd, 'noSecret3Ignore');
 		await processExitNotExpected(async () => await pack({ cwd, packagePath: getVisxOutputPath(), ignoreFile }), 'Should not have exited');
+	});
+});
+
+describe('pack installed @types/vscode', function () {
+	this.timeout(60000);
+
+	const originalWarn = log.warn;
+	let root: string;
+	let warnings: string[];
+
+	beforeEach(() => {
+		root = fs.mkdtempSync(path.join(tmpdir(), 'vsce-types-'));
+		warnings = [];
+		log.warn = message => warnings.push(String(message));
+	});
+
+	afterEach(() => {
+		log.warn = originalWarn;
+		fs.rmSync(root, { recursive: true, force: true });
+	});
+
+	function createExtension(cwd: string, engine: string, devDependencies: Record<string, string>): void {
+		fs.mkdirSync(cwd, { recursive: true });
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+			name: 'demo',
+			publisher: 'demo',
+			version: '0.0.1',
+			license: 'MIT',
+			repository: 'https://github.com/microsoft/vscode-vsce',
+			engines: { vscode: engine },
+			devDependencies,
+		}));
+		fs.writeFileSync(path.join(cwd, 'README.md'), '# demo');
+		fs.writeFileSync(path.join(cwd, 'LICENSE'), 'MIT');
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), 'node_modules/**');
+	}
+
+	function installTypes(dir: string, version: string): void {
+		const typesDir = path.join(dir, 'node_modules', '@types', 'vscode');
+		fs.mkdirSync(typesDir, { recursive: true });
+		fs.writeFileSync(path.join(typesDir, 'package.json'), JSON.stringify({ name: '@types/vscode', version }));
+	}
+
+	async function packAndGetTypesWarnings(cwd: string): Promise<string[]> {
+		await pack({ cwd, dependencies: false, packagePath: path.join(root, 'out.vsix') });
+		assert.ok(fs.existsSync(path.join(root, 'out.vsix')), 'Expected the extension to be packaged');
+		return warnings.filter(w => w.includes('@types/vscode'));
+	}
+
+	it('should warn when the installed version is newer than engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		const typesWarnings = await packAndGetTypesWarnings(root);
+
+		assert.strictEqual(typesWarnings.length, 1);
+		assert.match(typesWarnings[0], /Installed @types\/vscode 1\.94\.0 is newer than engines\.vscode \^1\.84\.0/);
+	});
+
+	it('should warn when a newer version is hoisted to a parent folder', async () => {
+		const cwd = path.join(root, 'packages', 'extension');
+		createExtension(cwd, '^1.84.0', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		assert.strictEqual((await packAndGetTypesWarnings(cwd)).length, 1);
+	});
+
+	it('should not warn when the installed version matches engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '~1.84.0' });
+		installTypes(root, '1.84.5');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when @types/vscode is not installed', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.84.0' });
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when engines.vscode is *', async () => {
+		createExtension(root, '*', { '@types/vscode': '^1.84.0' });
+		installTypes(root, '1.94.0');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should not warn when @types/vscode is not declared', async () => {
+		createExtension(root, '^1.84.0', {});
+		installTypes(root, '1.94.0');
+
+		assert.deepStrictEqual(await packAndGetTypesWarnings(root), []);
+	});
+
+	it('should still fail when the declared version is newer than engines.vscode', async () => {
+		createExtension(root, '^1.84.0', { '@types/vscode': '^1.94.0' });
+		installTypes(root, '1.94.0');
+
+		await assert.rejects(
+			pack({ cwd: root, dependencies: false, packagePath: path.join(root, 'out.vsix') }),
+			/@types\/vscode \^1\.94\.0 greater than engines\.vscode \^1\.84\.0/
+		);
+		assert.deepStrictEqual(warnings.filter(w => w.includes('@types/vscode')), []);
 	});
 });
 
