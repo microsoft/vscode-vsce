@@ -812,7 +812,7 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					return `${isImage}[${title}](${link})`;
 				}
 
-				const isLinkRelative = !/^\w+:\/\//.test(link) && link[0] !== '#';
+				const isLinkRelative = !/^\w+:\/\//.test(link) && link[0] !== '#' && !/^data:/i.test(link);
 
 				if (!this.baseContentUrl && !this.baseImagesUrl) {
 					const asset = isImage ? 'image' : 'link';
@@ -940,8 +940,12 @@ export abstract class MarkdownProcessor extends BaseProcessor {
 					throw new Error(`Invalid image source in ${this.name}: ${src}`);
 				}
 
-				if (/^data:$/i.test(srcUrl.protocol) && /^image$/i.test(srcUrl.host) && /\/svg/i.test(srcUrl.pathname)) {
-					throw new Error(`SVG data URLs are not allowed in ${this.name}: ${src}`);
+				if (/^data:$/i.test(srcUrl.protocol) && /^image\//i.test(srcUrl.pathname)) {
+					if (/^image\/svg/i.test(srcUrl.pathname)) {
+						throw new Error(`SVG data URLs are not allowed in ${this.name}: ${src}`);
+					}
+
+					continue;
 				}
 
 				if (!/^https:$/i.test(srcUrl.protocol)) {
