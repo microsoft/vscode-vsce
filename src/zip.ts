@@ -74,3 +74,22 @@ export async function readVSIXPackage(packagePath: string): Promise<{ manifest: 
 		xmlManifest: await parseXmlManifest(rawXmlManifest.toString('utf8')),
 	};
 }
+
+export async function listZipEntries(packagePath: string): Promise<string[]> {
+	const zipfile = await new Promise<ZipFile>((c, e) =>
+		open(packagePath, { lazyEntries: true }, (err, zipfile) => (err ? e(err) : c(zipfile!)))
+	);
+
+	return await new Promise((c, e) => {
+		const names: string[] = [];
+
+		zipfile.once('error', e);
+		zipfile.once('end', () => c(names));
+
+		zipfile.on('entry', (entry: Entry) => {
+			names.push(entry.fileName);
+			zipfile.readEntry();
+		});
+		zipfile.readEntry();
+	});
+}

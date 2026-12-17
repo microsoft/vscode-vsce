@@ -24,6 +24,7 @@ const commands = [
 	'publish',
 	'unpublish',
 	'generate-manifest',
+	'verify-package',
 	'verify-signature',
 	'ls-publishers',
 	'delete-publisher',
