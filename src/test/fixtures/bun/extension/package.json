@@ -1,0 +1,16 @@
+{
+	"name": "bun-extension",
+	"publisher": "test",
+	"version": "1.0.0",
+	"engines": { "vscode": "*" },
+	"main": "./index.js",
+	"activationEvents": [],
+	"dependencies": {
+		"legacy": "file:../legacy.tgz",
+		"runtime": "file:../runtime-v2.tgz",
+		"@fixture/shared": "file:../shared.tgz"
+	},
+	"devDependencies": {
+		"dev-only": "file:../dev-only.tgz"
+	}
+}

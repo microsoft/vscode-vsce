@@ -64,9 +64,11 @@ function withPackageManager(command: Command): Command {
 		.option('--no-yarn', 'Use npm instead of Yarn')
 		.option('--pnpm', 'Use pnpm (auto-detected from pnpm-lock.yaml or a pnpm workspace)')
 		.option('--no-pnpm', 'Disable pnpm detection')
+		.option('--bun', 'Use Bun (auto-detected from bun.lock or bun.lockb)')
+		.option('--no-bun', 'Disable Bun detection')
 		// Keep the default undefined so package.json can supply it.
-		.option('--dependencies', 'Enable dependency detection via npm, Yarn or pnpm', undefined)
-		.option('--no-dependencies', 'Disable dependency detection via npm, Yarn or pnpm', undefined);
+		.option('--dependencies', 'Enable dependency detection via npm, Yarn, pnpm or Bun', undefined)
+		.option('--no-dependencies', 'Disable dependency detection via npm, Yarn, pnpm or Bun', undefined);
 }
 
 module.exports = function (argv: string[]): void {
@@ -86,8 +88,8 @@ module.exports = function (argv: string[]): void {
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--follow-symlinks', 'Recurse into symlinked directories instead of treating them as files')
-		.action(({ tree, yarn, pnpm, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }) =>
-			main(ls({ tree, useYarn: yarn, usePnpm: pnpm, dependencyEntryPoints: packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
+		.action(({ tree, yarn, pnpm, bun, packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }) =>
+			main(ls({ tree, useYarn: yarn, usePnpm: pnpm, useBun: bun, dependencyEntryPoints: packagedDependencies, ignoreFile, dependencies, readmePath, followSymlinks }))
 		);
 
 	withPackageManager(program.command('package [version]'))
@@ -98,7 +100,7 @@ module.exports = function (argv: string[]): void {
 		.option('--ignore-other-target-folders', `Ignore other target folders. Valid only when --target <target> is provided.`)
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--changelog-path <path>', 'Path to CHANGELOG file (defaults to CHANGELOG.md)')
-		.option('-m, --message <commit message>', 'Commit message used when calling `npm version` or `pnpm version`.')
+		.option('-m, --message <commit message>', 'Commit message used when bumping the version.')
 		.option(
 			'--no-git-tag-version',
 			'Do not create a version commit and tag when bumping the version. Valid only when [version] is provided.'
@@ -147,6 +149,7 @@ module.exports = function (argv: string[]): void {
 					baseImagesUrl,
 					yarn,
 					pnpm,
+					bun,
 					ignoreFile,
 					gitHubIssueLinking,
 					gitLabIssueLinking,
@@ -181,6 +184,7 @@ module.exports = function (argv: string[]): void {
 						baseImagesUrl,
 						useYarn: yarn,
 						usePnpm: pnpm,
+						useBun: bun,
 						ignoreFile,
 						gitHubIssueLinking,
 						gitLabIssueLinking,
@@ -215,7 +219,7 @@ module.exports = function (argv: string[]): void {
 		.option('--ignore-other-target-folders', `Ignore other target folders. Valid only when --target <target> is provided.`)
 		.option('--readme-path <path>', 'Path to README file (defaults to README.md)')
 		.option('--changelog-path <path>', 'Path to CHANGELOG file (defaults to CHANGELOG.md)')
-		.option('-m, --message <commit message>', 'Commit message used when calling `npm version` or `pnpm version`.')
+		.option('-m, --message <commit message>', 'Commit message used when bumping the version.')
 		.option(
 			'--no-git-tag-version',
 			'Do not create a version commit and tag when bumping the version. Valid only when [version] is provided.'
@@ -275,6 +279,7 @@ module.exports = function (argv: string[]): void {
 					baseImagesUrl,
 					yarn,
 					pnpm,
+					bun,
 					verify,
 					noVerify,
 					allowProposedApis,
@@ -317,6 +322,7 @@ module.exports = function (argv: string[]): void {
 						baseImagesUrl,
 						useYarn: yarn,
 						usePnpm: pnpm,
+						useBun: bun,
 						noVerify: noVerify || !verify,
 						allowProposedApis,
 						allowAllProposedApis,

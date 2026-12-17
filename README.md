@@ -65,6 +65,17 @@ Supported package managers:
 - `npm >=6`
 - `yarn >=1 <2`
 - `pnpm` with an isolated or hoisted `node_modules` installation
+- `bun` with an isolated or hoisted `node_modules` installation
+
+### Packaging a Bun extension
+
+Run `bun install` first, then run `vsce ls`, `vsce package` or `vsce publish` from the extension directory. Select Bun with `--bun` or `"vsce": { "bun": true }`. This also works in a workspace where the Bun lockfile is in a parent directory.
+
+`vsce` recognizes `"packageManager": "bun@..."` in the extension's `package.json`. Otherwise, it uses a local `bun.lock` or `bun.lockb` only if no other package manager was detected. Existing npm, Yarn and pnpm lockfiles take precedence over a Bun lockfile. Use `--no-bun` to disable Bun detection. Neither `--no-yarn` nor `--no-pnpm` switches an existing pipeline to Bun based on a lockfile.
+
+`vsce` follows installed production dependencies, including linked workspace packages, without copying the Bun store or requiring npm. If removing workspace symlinks would make a missing optional peer visible, `vsce` stops rather than changing what the extension loads. Bundle the extension in that case. For bundled extensions, `vsce package --bun --no-dependencies` still runs `bun run vscode:prepublish` if defined. Version bumps use `bun pm version`. Keep Bun on `PATH` for these commands.
+
+In the API, use `PackageManager.Bun` for `listFiles` (which defaults to npm), or `useBun: true` for `createVSIX` and `publish`.
 
 ### Packaging a pnpm extension
 
@@ -146,4 +157,6 @@ Tests can be executed with:
 $ npm test
 ```
 
-> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. Install [pnpm](https://pnpm.io/installation) to also run the offline installation tests. CI sets `VSCE_TEST_REQUIRE_PNPM=1` to require them.
+> **Note:** [Yarn](https://www.npmjs.com/package/yarn) is required to run the tests. Install [pnpm](https://pnpm.io/installation) and [Bun](https://bun.com/docs/installation) to also run their respective offline installation tests. CI sets `VSCE_TEST_REQUIRE_PNPM=1` to require the pnpm tests and `VSCE_TEST_REQUIRE_BUN=1` on Linux to require the Bun tests.
+
+The [Bun fixture](./src/test/fixtures/bun) contains only source files. The tests pack its local dependencies into temporary tarballs, install them with both linkers, and compare the extension's behavior before and after packaging. Run just these integration tests with `npm test -- --grep "Bun offline installs"`.

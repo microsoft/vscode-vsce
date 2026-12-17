@@ -369,6 +369,18 @@ describe('glob: default ignore rules', function () {
 		assert.deepStrictEqual(await list(cwd), ['package.json', 'src/index.js']);
 	});
 
+	it('ignores Bun metadata only for Bun projects and still honors explicit includes', async () => {
+		const cwd = createExtension({
+			'bun.lock': '', 'bun.lockb': '', 'bunfig.toml': '', '.bun/cache/file': '', 'nested/bun.lock': '',
+		});
+		assert.deepStrictEqual(await list(cwd), ['nested/bun.lock', 'package.json']);
+		assert.deepStrictEqual(await list(cwd, { useBun: false }), [
+			'.bun/cache/file', 'bun.lock', 'bun.lockb', 'bunfig.toml', 'nested/bun.lock', 'package.json',
+		]);
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), '!bun.lock\n');
+		assert.deepStrictEqual(await list(cwd), ['bun.lock', 'nested/bun.lock', 'package.json']);
+	});
+
 	it('should not ignore files that only look like default ignores', async () => {
 		const cwd = createExtension({
 			'.vscodeignore': '',

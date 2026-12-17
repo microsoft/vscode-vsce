@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as semver from 'semver';
 import { ExtensionQueryFlags, PublishedExtension } from 'azure-devops-node-api/interfaces/GalleryInterfaces';
-import { pack, readManifest, versionBump, prepublish, signPackage, createSignatureArchive, loadVsceSign } from './package';
+import { pack, readManifest, preparePackage, signPackage, createSignatureArchive, loadVsceSign } from './package';
 import { getPublisher } from './store';
 import { getGalleryAPI, read, getPublishedUrl, log, getHubUrl, patchOptionsWithManifest } from './util';
 import { ManifestPackage, ManifestPublish } from './manifest';
@@ -67,6 +67,10 @@ export interface IPublishOptions {
 	 * Use pnpm for scripts and production dependencies.
 	 */
 	readonly usePnpm?: boolean;
+	/**
+	 * Use Bun for scripts, version bumps and production dependencies.
+	 */
+	readonly useBun?: boolean;
 	readonly dependencyEntryPoints?: string[];
 	readonly ignoreFile?: string;
 
@@ -189,8 +193,7 @@ export async function publish(options: IPublishOptions = {}): Promise<any> {
 		// Validate marketplace requirements before prepublish to avoid unnecessary work
 		validateManifestForPublishing(manifest, options);
 
-		await prepublish(cwd, manifest, options);
-		await versionBump(options);
+		options = await preparePackage(cwd, manifest, options);
 
 		if (options.targets) {
 			for (const target of options.targets) {

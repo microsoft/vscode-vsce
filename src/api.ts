@@ -25,6 +25,7 @@ export enum PackageManager {
 	Yarn,
 	None,
 	Pnpm,
+	Bun,
 }
 
 /**
@@ -87,6 +88,7 @@ export function listFiles(options: IListFilesOptions = {}): Promise<string[]> {
 		...options,
 		useYarn: dependencies ? options.packageManager === PackageManager.Yarn : undefined,
 		usePnpm: dependencies ? options.packageManager === PackageManager.Pnpm : undefined,
+		useBun: dependencies ? options.packageManager === PackageManager.Bun : undefined,
 		dependencies,
 	});
 }

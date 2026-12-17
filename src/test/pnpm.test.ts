@@ -6,9 +6,9 @@ import { tmpdir } from 'os';
 import { listFiles, PackageManager } from '../api';
 import { getPackageManager } from '../packageManager';
 import { listFiles as list, pack } from '../package';
-import { InstalledPackage, layoutPnpmPackages } from '../pnpm';
+import { InstalledPackage, layoutPackages } from '../dependencyGraph';
 import { readZip } from '../zip';
-import { fakePnpm, runVsce } from './cli';
+import { fakePackageManager, runVsce } from './cli';
 
 describe('pnpm', function () {
 	this.timeout(30_000);
@@ -98,7 +98,7 @@ describe('pnpm', function () {
 		fs.writeFileSync(path.join(cwd, 'node_modules', '.modules.yaml'), '{}');
 		const tools = path.join(root, 'my tools');
 		fs.mkdirSync(tools);
-		const env = fakePnpm(tools, `
+		const env = fakePackageManager(tools, 'pnpm', `
 			const fs = require('fs');
 			const args = process.argv.slice(2);
 			fs.appendFileSync('calls.log', args.join(' ') + '\\n');
@@ -116,7 +116,7 @@ describe('pnpm', function () {
 		writePackage(cwd, {});
 		fs.mkdirSync(path.join(cwd, 'node_modules'));
 		fs.writeFileSync(path.join(cwd, 'node_modules', '.modules.yaml'), '{}');
-		const env = fakePnpm(root, `
+		const env = fakePackageManager(root, 'pnpm', `
 			if (process.env.FAIL_LIST) {
 				console.error('pnpm failed to read the lockfile');
 				process.exit(1);
@@ -196,7 +196,7 @@ describe('pnpm', function () {
 		writePackage(path.join(modules, 'second/node_modules/shared'), {});
 		writePackage(path.join(modules, 'injected'), {});
 		fs.writeFileSync(path.join(modules, '.modules.yaml'), 'nodeLinker: hoisted');
-		const env = fakePnpm(root, `
+		const env = fakePackageManager(root, 'pnpm', `
 			const shared = { from: 'shared', version: '1.0.0' };
 			const second = { path: '/second', version: '1', dependencies: {
 				shared: { ...shared, path: '/second/node_modules/shared', deduped: true },
@@ -296,7 +296,7 @@ describe('pnpm', function () {
 		writePackage(path.join(modules, 'removed'), {});
 		writePackage(path.join(modules, 'injected'), {});
 		fs.writeFileSync(path.join(modules, '.modules.yaml'), 'nodeLinker: hoisted');
-		const env = fakePnpm(root, `
+		const env = fakePackageManager(root, 'pnpm', `
 			require('assert').deepStrictEqual(process.argv.slice(2), ['list', '--prod', '--json', '--depth=99999']);
 			const injected = { version: '1.0.0', path: '.pnpm/injected@1/node_modules/injected' };
 			const lib = { version: '1.0.0', path: '.pnpm/lib@1/node_modules/lib', dependencies: { injected } };
@@ -436,7 +436,7 @@ describe('pnpm dependency layout', () => {
 		b1.dependencies.set('a', a2);
 		a2.dependencies.set('b', b2);
 		b2.dependencies.set('a', a1);
-		assert.throws(() => layoutPnpmPackages([root, a1, b1, a2, b2], 'ext'), /circular dependency.*Bundle/);
+		assert.throws(() => layoutPackages([root, a1, b1, a2, b2], 'ext'), /circular dependency.*Bundle/);
 	});
 
 	it('preserves Node resolution for every dependency in 500 generated graphs', () => {
@@ -463,7 +463,7 @@ describe('pnpm dependency layout', () => {
 					}
 				}
 			}
-			const packages = layoutPnpmPackages(graph, 'ext');
+			const packages = layoutPackages(graph, 'ext');
 			const placed = new Map(packages.map(p => [p.packagedPath, p.source]));
 			assert.strictEqual(placed.size, packages.length, `duplicate destination in graph ${run}`);
 			for (const [location, source] of placed) {

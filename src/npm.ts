@@ -5,7 +5,8 @@ import { promisify } from 'util';
 import { CancellationToken, nonnull } from './util';
 import { parsePackageSpec } from './packageSpec';
 import type { IDependencyFolder, PackageManagerName } from './packageManager';
-import { getPnpmDependencies } from './pnpm';
+import { getProductionDependencies } from './dependencyGraph';
+import { getPnpmInstall } from './pnpm';
 
 const exists = (file: string) =>
 	fs.promises.stat(file).then(
@@ -466,8 +467,11 @@ export async function getDependencies(
 	includeDependencies: boolean,
 	packagedDependencies?: string[]
 ): Promise<IDependencyFolder[]> {
-	if (manager === 'pnpm') {
-		return getPnpmDependencies(cwd, includeDependencies ? packagedDependencies : []);
+	if (manager === 'pnpm' || manager === 'bun') {
+		const root = await fs.promises.realpath(cwd);
+		const entryPoints = includeDependencies ? packagedDependencies : [];
+		const metadata = manager === 'pnpm' ? await getPnpmInstall(root, entryPoints?.length !== 0) : undefined;
+		return getProductionDependencies(root, manager, entryPoints, metadata);
 	}
 	if (!includeDependencies) {
 		return [{ dir: cwd, prefix: '' }];
