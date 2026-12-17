@@ -138,6 +138,7 @@ const STATUS_MESSAGES: Record<number, string> = {
 
 /** A local stand-in for the Marketplace Gallery REST API used by `vsce publish`. */
 class FakeMarketplace {
+	discoveryRequests = 0;
 	readonly requests: RecordedRequest[] = [];
 	readonly lookupBehaviors: Behavior[] = [];
 	readonly uploadBehaviors: Behavior[] = [];
@@ -180,6 +181,7 @@ class FakeMarketplace {
 		const url = new URL(req.url!, 'http://localhost');
 
 		if (req.method === 'OPTIONS') {
+			this.discoveryRequests++;
 			return reply(res, 200, LOCATIONS);
 		}
 
@@ -346,6 +348,40 @@ describe('publishToGallery against a fake Marketplace', function () {
 		marketplace.published.some(p => p.version === '1.0.0' && p.targetPlatform === target);
 	const acceptedEarlier = (description = 'pub.ext v1.0.0') =>
 		logs.messages.includes(`info: An earlier attempt to publish '${description}' was accepted by the Marketplace.`);
+
+	it('verifies a pre-release VSIX locally and only contacts the Marketplace when publishing the same bytes', async () => {
+		const cwd = fs.mkdtempSync(path.join(directory, 'verify-'));
+		const env = { VSCE_MARKETPLACE_URL: marketplace.url, VSCE_STORE: 'file', VSCE_PAT: '' };
+		const file = path.join(cwd, 'web extension.vsix');
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+			name: 'ext', publisher: 'pub', version: '1.0.0', engines: { vscode: '^1.80.0' },
+			displayName: '%title%', browser: './web', files: ['web.js', 'package.nls.json'],
+			contributes: { commands: [{ command: 'ext.run', title: 'Run' }] },
+			scripts: { 'vscode:prepublish': 'exit 1' },
+		}));
+		fs.writeFileSync(path.join(cwd, 'package.nls.json'), JSON.stringify({ title: 'A & B <Preview>' }));
+		fs.writeFileSync(path.join(cwd, 'web.js'), 'throw new Error("Do not run extension code");');
+		await pack({
+			cwd, packagePath: file, target: 'web', preRelease: true, dependencies: false,
+			allowMissingRepository: true, skipLicense: true,
+		});
+		const original = fs.readFileSync(file);
+		const before = fs.readdirSync(cwd);
+
+		await runVsce(cwd, ['verify', '-i', file], env);
+		await assert.rejects(runVsce(cwd, ['verify', vsixPath], env), (err: { stdout: string; stderr: string }) =>
+			/Cannot read VSIX/.test(err.stderr + err.stdout)
+		);
+		assert.strictEqual(marketplace.discoveryRequests, 0);
+		assert.strictEqual(marketplace.requests.length, 0);
+		assert.deepStrictEqual(fs.readdirSync(cwd), before);
+		assert.deepStrictEqual(fs.readFileSync(file), original);
+
+		marketplace.uploading = { version: '1.0.0', targetPlatform: 'web' };
+		await runVsce(cwd, ['publish', '-i', file, '--pre-release', '--pat', 'fake-token'], env);
+		assert.deepStrictEqual(marketplace.requests.map(request => request.kind), ['lookup', 'update']);
+		assert.deepStrictEqual(marketplace.uploads[0].body, original);
+	});
 
 	it('publishes a pnpm extension from source and runs pnpm prepublish even for a bundled extension', async () => {
 		const cwd = path.join(directory, 'pnpm project');

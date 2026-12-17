@@ -1,6 +1,13 @@
 import { promisify } from 'util';
 import { parseString } from 'xml2js';
 
+export const vsixNamespace = 'http://schemas.microsoft.com/developer/vsx-schema/2011';
+export const contentTypesNamespace = 'http://schemas.openxmlformats.org/package/2006/content-types';
+export const installationTarget = 'Microsoft.VisualStudio.Code';
+export const engineProperty = 'Microsoft.VisualStudio.Code.Engine';
+export const preReleaseProperty = 'Microsoft.VisualStudio.Code.PreRelease';
+export const manifestAsset = 'Microsoft.VisualStudio.Code.Manifest';
+
 function createXMLParser<T>(): (raw: string) => Promise<T> {
 	return promisify<string, T>(parseString);
 }
