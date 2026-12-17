@@ -1,4 +1,5 @@
 import * as semver from 'semver';
+import { UnverifiedManifest } from './manifest';
 import { log } from './util';
 import { parsePackageSpec } from './packageSpec';
 
@@ -54,6 +55,42 @@ export function validateEngineCompatibility(version: string | undefined): string
 	}
 
 	return version;
+}
+
+// These contributions are read by the tag and localization processors when packaging.
+export function validateContributions(contributes: UnverifiedManifest['contributes']): void {
+	if (contributes === undefined) {
+		return;
+	}
+	if (!contributes || typeof contributes !== 'object' || Array.isArray(contributes)) {
+		throw new Error('Expected "contributes" to be an object.');
+	}
+	for (const key of ['languages', 'grammars', 'localizations'] as const) {
+		const entries = contributes[key];
+		if (entries !== undefined && (!Array.isArray(entries) || entries.some(item => !item || typeof item !== 'object' || Array.isArray(item)))) {
+			throw new Error(`Expected "contributes.${key}" to be an array of objects.`);
+		}
+	}
+	for (const [index, language] of (contributes.languages ?? []).entries()) {
+		if (typeof language?.id !== 'string' || !language.id) {
+			throw new Error(`Missing or invalid "contributes.languages[${index}].id".`);
+		}
+		for (const key of ['aliases', 'extensions'] as const) {
+			const values = language[key];
+			if (values !== undefined && (!Array.isArray(values) || values.some(value => typeof value !== 'string'))) {
+				throw new Error(`Expected "contributes.languages[${index}].${key}" to be an array of strings.`);
+			}
+		}
+	}
+	for (const [index, localization] of (contributes.localizations ?? []).entries()) {
+		if (typeof localization?.languageId !== 'string' || !localization.languageId) {
+			throw new Error(`Missing or invalid "contributes.localizations[${index}].languageId".`);
+		}
+		if (!Array.isArray(localization.translations) ||
+			localization.translations.some(t => typeof t?.id !== 'string' || typeof t.path !== 'string')) {
+			throw new Error(`Expected "contributes.localizations[${index}].translations" to be an array of objects with "id" and "path" strings.`);
+		}
+	}
 }
 
 /**
