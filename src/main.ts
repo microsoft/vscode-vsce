@@ -1,6 +1,7 @@
 import { Command, Option } from 'commander';
 import { packageCommand, ls, Targets, generateManifest, verifySignature } from './package';
 import { publish, unpublish } from './publish';
+import { verify } from './verify';
 import { show } from './show';
 import { search } from './search';
 import { listPublishers, deletePublisher, loginPublisher, logoutPublisher, verifyPat } from './store';
@@ -34,12 +35,12 @@ See https://code.visualstudio.com/api/working-with-extensions/publishing-extensi
 	process.exit(1);
 }
 
-function main(task: Promise<any>): void {
+function main(task: Promise<any>, { checkForUpdates = true } = {}): void {
 	let latestVersion: string | null = null;
 
 	const token = new CancellationToken();
 
-	if (isatty(1)) {
+	if (checkForUpdates && isatty(1)) {
 		getLatestVersion(pkg.name, token)
 			.then(version => (latestVersion = version))
 			.catch(_ => {
@@ -357,6 +358,23 @@ module.exports = function (argv: string[]): void {
 		.requiredOption('-i, --packagePath <path>', 'Path to the VSIX package')
 		.option('-o, --out <path>', 'Output the extension manifest to <path> location (defaults to <packagename>.manifest)')
 		.action(({ packagePath, out }) => main(generateManifest(packagePath, out)));
+
+	program
+		.command('verify [vsix]')
+		.description('Checks the file structure and manifests of a VSIX package without publishing it.')
+		.option<string[]>('-i, --packagePath <path>', 'Path to the VSIX package (instead of the positional argument)',
+			(value, paths = []) => [...paths, value])
+		.allowExcessArguments(false)
+		.action((vsix: string | undefined, { packagePath = [] }: { packagePath?: string[] }, command: Command) => {
+			const paths = vsix === undefined ? packagePath : [vsix, ...packagePath];
+			if (paths.length > 1) {
+				command.error('Specify exactly one VSIX package, either as an argument or with --packagePath.');
+			}
+			if (!paths[0]) {
+				command.error('Missing VSIX package path. Usage: vsce verify <vsix>');
+			}
+			main(verify(paths[0]).then(() => log.done(`Verified ${paths[0]}`)), { checkForUpdates: false });
+		});
 
 	program
 		.command('verify-signature')

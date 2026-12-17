@@ -23,6 +23,7 @@ import {
 	validateInstalledVSCodeTypesCompatibility,
 	validatePublisher,
 	validateExtensionDependencies,
+	validateContributions,
 } from './validation';
 import { getDependencies, getInstalledPackageVersion } from './npm';
 import { getPackageManager, IDependencyFolder, PackageManagerOptions } from './packageManager';
@@ -30,6 +31,7 @@ import * as GitHost from 'hosted-git-info';
 import * as jsonc from 'jsonc-parser';
 import { getRuleNameFromRuleId, lintFiles, lintText, prettyPrintLintResult } from './secretLint';
 import { parsePackageSpec } from './packageSpec';
+import { contentTypesNamespace, engineProperty, installationTarget, manifestAsset, preReleaseProperty, vsixNamespace } from './xml';
 
 const minimatchOptions: MinimatchOptions = { dot: true };
 
@@ -481,6 +483,35 @@ export const Targets = new Set([
 	'web',
 ]);
 
+export function validateTargetAndPreRelease(engine: string, target?: string, preRelease?: boolean): void {
+	if (!target && !preRelease) {
+		return;
+	}
+
+	let engineSemver: ReturnType<typeof parsePackageSpec>;
+	try {
+		engineSemver = parsePackageSpec(`vscode@${engine}`);
+	} catch {
+		throw new Error('Failed to parse semver of engines.vscode');
+	}
+	const minEngineVersion = semver.minVersion(engineSemver.range);
+	if (!minEngineVersion) {
+		throw new Error('Failed to get minVersion of engines.vscode');
+	}
+
+	if (target) {
+		if (engineSemver.version !== 'latest' && !semver.satisfies(minEngineVersion, '>=1.61', { includePrerelease: true })) {
+			throw new Error(`Platform specific extension is supported by VS Code >=1.61. Current 'engines.vscode' is '${engine}'.`);
+		}
+		if (!Targets.has(target)) {
+			throw new Error(`'${target}' is not a valid VS Code target. Valid targets: ${[...Targets].join(', ')}`);
+		}
+	}
+	if (preRelease && engineSemver.version !== 'latest' && !semver.satisfies(minEngineVersion, '>=1.63', { includePrerelease: true })) {
+		throw new Error(`Pre-release versions are supported by VS Code >=1.63. Current 'engines.vscode' is '${engine}'.`);
+	}
+}
+
 export class ManifestProcessor extends BaseProcessor {
 	constructor(manifest: ManifestPackage, private readonly options: IPackageOptions = {}) {
 		super(manifest);
@@ -510,39 +541,7 @@ export class ManifestProcessor extends BaseProcessor {
 		const target = options.target;
 		const preRelease = options.preRelease;
 
-		if (target || preRelease) {
-			let engineSemver: ReturnType<typeof parsePackageSpec>;
-
-			try {
-				engineSemver = parsePackageSpec(`vscode@${manifest.engines.vscode}`);
-			} catch (err) {
-				throw new Error('Failed to parse semver of engines.vscode');
-			}
-
-			const minEngineVersion = semver.minVersion(engineSemver.range);
-			if (!minEngineVersion) {
-				throw new Error('Failed to get minVersion of engines.vscode')
-			}
-
-			if (target) {
-				if (engineSemver.version !== 'latest' && !semver.satisfies(minEngineVersion, '>=1.61', { includePrerelease: true })) {
-					throw new Error(
-						`Platform specific extension is supported by VS Code >=1.61. Current 'engines.vscode' is '${manifest.engines.vscode}'.`
-					);
-				}
-				if (!Targets.has(target)) {
-					throw new Error(`'${target}' is not a valid VS Code target. Valid targets: ${[...Targets].join(', ')}`);
-				}
-			}
-
-			if (preRelease) {
-				if (engineSemver.version !== 'latest' && !semver.satisfies(minEngineVersion, '>=1.63', { includePrerelease: true })) {
-					throw new Error(
-						`Pre-release versions are supported by VS Code >=1.63. Current 'engines.vscode' is '${manifest.engines.vscode}'.`
-					);
-				}
-			}
-		}
+		validateTargetAndPreRelease(manifest.engines.vscode, target, preRelease);
 
 		this.vsix = {
 			...this.vsix,
@@ -1160,39 +1159,23 @@ export class LicenseProcessor extends BaseProcessor {
 	}
 }
 
+export function getMissingEntryPoints(manifest: ManifestPackage, files: ReadonlySet<string>): string[] {
+	return [manifest.main, manifest.browser]
+		.filter((entry): entry is string => !!entry)
+		.map(entry => util.normalize(path.join('extension', entry)))
+		.filter(entry => !files.has(entry) && !files.has(entry + '.js'));
+}
+
 class LaunchEntryPointProcessor extends BaseProcessor {
 	private seenFiles: Set<string> = new Set<string>();
-
-	constructor(manifest: ManifestPackage) {
-		super(manifest);
-	}
 
 	onFile(file: IFile): Promise<IFile> {
 		this.seenFiles.add(util.normalize(file.path));
 		return Promise.resolve(file);
 	}
 
-	private hasSeenEntrypointFile(filePath: string): boolean {
-		return this.seenFiles.has(filePath) || this.seenFiles.has(filePath + '.js');
-	}
-
 	async onEnd(): Promise<void> {
-		const missingEntryPoints: string[] = [];
-
-		if (this.manifest.main) {
-			const mainPath = util.normalize(path.join('extension', this.manifest.main));
-			if (!this.hasSeenEntrypointFile(mainPath)) {
-				missingEntryPoints.push(mainPath);
-			}
-		}
-
-		if (this.manifest.browser) {
-			const browserPath = util.normalize(path.join('extension', this.manifest.browser));
-			if (!this.hasSeenEntrypointFile(browserPath)) {
-				missingEntryPoints.push(browserPath);
-			}
-		}
-
+		const missingEntryPoints = getMissingEntryPoints(this.manifest, this.seenFiles);
 		if (missingEntryPoints.length > 0) {
 			const files: string = missingEntryPoints.join(',\n  ');
 			const hint = this.manifest.files && this.manifest.files.length > 0
@@ -1203,6 +1186,10 @@ class LaunchEntryPointProcessor extends BaseProcessor {
 	}
 }
 
+export function getIconPath(manifest: ManifestPackage): string | undefined {
+	return manifest.icon && path.posix.normalize(util.filePathToVsixPath(manifest.icon));
+}
+
 class IconProcessor extends BaseProcessor {
 	private icon: string | undefined;
 	private didFindIcon = false;
@@ -1210,7 +1197,7 @@ class IconProcessor extends BaseProcessor {
 	constructor(manifest: ManifestPackage) {
 		super(manifest);
 
-		this.icon = manifest.icon && path.posix.normalize(util.filePathToVsixPath(manifest.icon));
+		this.icon = getIconPath(manifest);
 		delete this.vsix.icon;
 	}
 
@@ -1351,39 +1338,36 @@ export class NLSProcessor extends BaseProcessor {
 }
 
 export class ValidationProcessor extends BaseProcessor {
-	private files = new Map<string, string[]>();
-	private duplicates = new Set<string>();
+	private paths: string[] = [];
 
 	async onFile(file: IFile): Promise<IFile> {
-		const lower = file.path.toLowerCase();
-		const existing = this.files.get(lower);
-
-		if (existing) {
-			this.duplicates.add(lower);
-			existing.push(file.path);
-		} else {
-			this.files.set(lower, [file.path]);
-		}
-
+		this.paths.push(file.path);
 		return file;
 	}
 
 	async onEnd() {
-		if (this.duplicates.size === 0) {
-			return;
+		validateFilePaths(this.paths);
+	}
+}
+
+export function validateFilePaths(paths: string[]): void {
+	const files = new Map<string, string[]>();
+	const duplicates = new Set<string>();
+	for (const filePath of paths) {
+		const lower = filePath.toLowerCase();
+		const existing = files.get(lower);
+
+		if (existing) {
+			duplicates.add(lower);
+			existing.push(filePath);
+		} else {
+			files.set(lower, [filePath]);
 		}
+	}
 
-		const messages = [
-			`The following files have the same case insensitive path, which isn't supported by the VSIX format:`,
-		];
-
-		for (const lower of this.duplicates) {
-			for (const filePath of this.files.get(lower)!) {
-				messages.push(`  - ${filePath}`);
-			}
-		}
-
-		throw new Error(messages.join('\n'));
+	if (duplicates.size > 0) {
+		const paths = [...duplicates].flatMap(lower => files.get(lower)!);
+		throw new Error(`The following files have the same case insensitive path, which isn't supported by the VSIX format:\n  - ${paths.join('\n  - ')}`);
 	}
 }
 
@@ -1403,6 +1387,7 @@ export function validateManifestForPackaging(manifest: UnverifiedManifest): Mani
 		throw new Error('Pricing can only be "Free" or "Trial"');
 	}
 
+	validateContributions(manifest.contributes);
 	const hasActivationEvents = !!manifest.activationEvents;
 	const hasImplicitLanguageActivationEvents = manifest.contributes?.languages;
 	const hasOtherImplicitActivationEvents =
@@ -1576,7 +1561,7 @@ function escape(value: any): string {
 
 export async function toVsixManifest(vsix: VSIX): Promise<string> {
 	return `<?xml version="1.0" encoding="utf-8"?>
-	<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
+	<PackageManifest Version="2.0.0" xmlns="${vsixNamespace}" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
 		<Metadata>
 			<Identity Language="en-US" Id="${escape(vsix.id)}" Version="${escape(vsix.version)}" Publisher="${escape(
 		vsix.publisher
@@ -1598,13 +1583,13 @@ export async function toVsixManifest(vsix: VSIX): Promise<string> {
 				.join('\n')}</Badges>`
 		}
 			<Properties>
-				<Property Id="Microsoft.VisualStudio.Code.Engine" Value="${escape(vsix.engine)}" />
+				<Property Id="${engineProperty}" Value="${escape(vsix.engine)}" />
 				<Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value="${escape(vsix.extensionDependencies)}" />
 				<Property Id="Microsoft.VisualStudio.Code.ExtensionPack" Value="${escape(vsix.extensionPack)}" />
 				<Property Id="Microsoft.VisualStudio.Code.ExtensionKind" Value="${escape(vsix.extensionKind)}" />
 				<Property Id="Microsoft.VisualStudio.Code.LocalizedLanguages" Value="${escape(vsix.localizedLanguages)}" />
 				<Property Id="Microsoft.VisualStudio.Code.EnabledApiProposals" Value="${escape(vsix.enabledApiProposals)}" />
-				${vsix.preRelease ? `<Property Id="Microsoft.VisualStudio.Code.PreRelease" Value="${escape(vsix.preRelease)}" />` : ''}
+				${vsix.preRelease ? `<Property Id="${preReleaseProperty}" Value="${escape(vsix.preRelease)}" />` : ''}
 				${vsix.executesCode ? `<Property Id="Microsoft.VisualStudio.Code.ExecutesCode" Value="${escape(vsix.executesCode)}" />` : ''}
 				${vsix.sponsorLink
 			? `<Property Id="Microsoft.VisualStudio.Code.SponsorLink" Value="${escape(vsix.sponsorLink)}" />`
@@ -1661,11 +1646,11 @@ export async function toVsixManifest(vsix: VSIX): Promise<string> {
 			${vsix.icon ? `<Icon>${escape(vsix.icon)}</Icon>` : ''}
 		</Metadata>
 		<Installation>
-			<InstallationTarget Id="Microsoft.VisualStudio.Code"/>
+			<InstallationTarget Id="${installationTarget}"/>
 		</Installation>
 		<Dependencies/>
 		<Assets>
-			<Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="${util.filePathToVsixPath('package.json')}" Addressable="true" />
+			<Asset Type="${manifestAsset}" Path="${util.filePathToVsixPath('package.json')}" Addressable="true" />
 			${vsix.assets
 			.map(asset => `<Asset Type="${escape(asset.type)}" Path="${escape(asset.path)}" Addressable="true" />`)
 			.join('\n')}
@@ -1703,7 +1688,7 @@ export async function toContentTypes(files: IFile[]): Promise<string> {
 	const sortedContentTypes = contentTypes.sort();
 
 	return `<?xml version="1.0" encoding="utf-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">${sortedContentTypes.join('')}</Types>
+<Types xmlns="${contentTypesNamespace}">${sortedContentTypes.join('')}</Types>
 `;
 }
 

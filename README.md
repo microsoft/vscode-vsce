@@ -77,6 +77,16 @@ Run `bun install` first, then run `vsce ls`, `vsce package` or `vsce publish` fr
 
 In the API, use `PackageManager.Bun` for `listFiles` (which defaults to npm), or `useBun: true` for `createVSIX` and `publish`.
 
+### Verifying a VSIX before publishing
+
+```console
+$ vsce verify my-extension-1.0.0.vsix
+```
+
+Run `vsce verify` on an existing package, from any directory. You can also pass the path with `-i` or `--packagePath`. It checks each file's ZIP checksum and looks for duplicate paths without extracting the extension. It validates `extension/package.json` (including the publisher), `extension.vsixmanifest` and `[Content_Types].xml`, then checks that the manifests agree and reference files in the package.
+
+The command runs offline and exits with a non-zero status if verification fails. It doesn't run extension scripts, require Marketplace credentials or check a signature (use `vsce verify-signature` for that). Passing these local checks doesn't guarantee Marketplace acceptance.
+
 ### Packaging a pnpm extension
 
 Run `pnpm install` first, then run `vsce ls`, `vsce package` or `vsce publish` from the extension directory. `vsce` detects pnpm from the `packageManager` field, `pnpm-lock.yaml`, the installed pnpm metadata or a `pnpm-workspace.yaml` in the project or a parent directory. Use `--pnpm` (or `"vsce": { "pnpm": true }`) to select it explicitly, or `--no-pnpm` to disable detection. The existing `--yarn` and `--no-yarn` flags still select Yarn and npm respectively.

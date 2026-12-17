@@ -1,0 +1,9 @@
+{
+	"name": "fixture",
+	"publisher": "sample",
+	"version": "1.0.0",
+	"engines": { "vscode": "^1.60.0" },
+	"main": "./main.js",
+	"activationEvents": ["onStartupFinished"],
+	"files": ["main.js"]
+}
