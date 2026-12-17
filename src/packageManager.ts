@@ -13,9 +13,10 @@ export interface IDependencyFolder {
 export interface PackageManagerOptions {
 	readonly useYarn?: boolean;
 	readonly usePnpm?: boolean;
+	readonly useBun?: boolean;
 }
 
-export type PackageManagerName = 'npm' | 'yarn' | 'pnpm';
+export type PackageManagerName = 'npm' | 'yarn' | 'pnpm' | 'bun';
 
 export async function exists(file: string): Promise<boolean> {
 	const stat = await fs.stat(file).catch((err: NodeJS.ErrnoException) => {
@@ -69,6 +70,12 @@ export async function getPackageManager(
 	if (options.usePnpm && options.useYarn) {
 		throw new Error('Cannot use both pnpm and Yarn.');
 	}
+	if (options.useBun && (options.usePnpm || options.useYarn)) {
+		throw new Error(`Cannot use both Bun and ${options.usePnpm ? 'pnpm' : 'Yarn'}.`);
+	}
+	if (options.useBun) {
+		return 'bun';
+	}
 	if (options.usePnpm) {
 		return 'pnpm';
 	}
@@ -77,6 +84,9 @@ export async function getPackageManager(
 	}
 	if (options.usePnpm !== false && /^pnpm(@|$)/.test(manifest.packageManager ?? '')) {
 		return 'pnpm';
+	}
+	if (options.useBun !== false && /^bun(@|$)/.test(manifest.packageManager ?? '')) {
+		return 'bun';
 	}
 	for (const name of ['yarn.lock', '.yarnrc', '.yarnrc.yaml', '.pnp.cjs', '.yarn']) {
 		if (await exists(path.join(cwd, name))) {
@@ -88,9 +98,17 @@ export async function getPackageManager(
 			return 'yarn';
 		}
 	}
+	// Preserve --no-pnpm's npm fallback rather than switching existing pipelines to Bun.
 	if (options.usePnpm === false || manifest.packageManager ||
 		await exists(path.join(cwd, 'package-lock.json')) || await exists(path.join(cwd, 'npm-shrinkwrap.json'))) {
 		return 'npm';
 	}
-	return await isPnpmProject(cwd) ? 'pnpm' : 'npm';
+	if (await isPnpmProject(cwd)) {
+		return 'pnpm';
+	}
+	// A stray Bun lockfile must not switch an existing npm, Yarn or pnpm project.
+	if (options.useBun !== false && (await exists(path.join(cwd, 'bun.lock')) || await exists(path.join(cwd, 'bun.lockb')))) {
+		return 'bun';
+	}
+	return 'npm';
 }

@@ -1,0 +1,13 @@
+{
+	"name": "legacy",
+	"version": "1.0.0",
+	"dependencies": {
+		"runtime": "file:../runtime-v1.tgz"
+	},
+	"peerDependencies": {
+		"@fixture/shared": "^1.0.0"
+	},
+	"peerDependenciesMeta": {
+		"@fixture/shared": { "optional": true }
+	}
+}

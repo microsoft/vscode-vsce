@@ -228,15 +228,24 @@ export const log = {
 	error: _log.bind(null, LogMessageType.ERROR) as LogFn,
 };
 
+const packageManagerOptions = new Map([
+	['yarn', 'useYarn'],
+	['pnpm', 'usePnpm'],
+	['bun', 'useBun'],
+]);
+
 export function patchOptionsWithManifest(options: any, manifest: ManifestPackage): void {
 	if (!manifest.vsce) {
 		return;
 	}
 
-	const managerSpecified = options.useYarn !== undefined || options.usePnpm !== undefined;
+	const managerKeys = [...packageManagerOptions.values()];
+	const managerSpecified = options.useYarn !== undefined || options.usePnpm === true || options.useBun === true;
+	const noPnpm = options.usePnpm === false;
 	for (const key of Object.keys(manifest.vsce)) {
-		const optionsKey = key === 'yarn' ? 'useYarn' : key === 'pnpm' ? 'usePnpm' : key;
-		if (managerSpecified && (optionsKey === 'useYarn' || optionsKey === 'usePnpm')) {
+		const optionsKey = packageManagerOptions.get(key) ?? key;
+		// --no-pnpm has historically overridden vsce.yarn. --no-bun only opts out of Bun.
+		if ((managerSpecified && managerKeys.includes(optionsKey)) || (noPnpm && optionsKey === 'useYarn')) {
 			continue;
 		}
 

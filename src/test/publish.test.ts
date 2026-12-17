@@ -13,7 +13,7 @@ import { ManifestPublish } from '../manifest';
 import { pack } from '../package';
 import { publish, publishToGallery } from '../publish';
 import { readZip } from '../zip';
-import { fakePnpm, runVsce } from './cli';
+import { fakePackageManager, runVsce } from './cli';
 import * as util from '../util';
 
 describe('publish', function () {
@@ -383,10 +383,15 @@ describe('publishToGallery against a fake Marketplace', function () {
 		assert.deepStrictEqual(marketplace.uploads[0].body, original);
 	});
 
-	it('publishes a pnpm extension from source and runs pnpm prepublish even for a bundled extension', async () => {
-		const cwd = path.join(directory, 'pnpm project');
+	for (const manager of ['pnpm', 'bun'] as const) {
+		it(`publishes a ${manager} extension from source and runs ${manager} prepublish even for a bundled extension`, () =>
+			publishFromSource(manager));
+	}
+
+	async function publishFromSource(manager: 'pnpm' | 'bun') {
+		const cwd = path.join(directory, `${manager} project`);
 		fs.mkdirSync(cwd);
-		const pnpm = fakePnpm(directory, `
+		const tools = fakePackageManager(directory, manager, `
 			require('assert').deepStrictEqual(process.argv.slice(2), ['run', 'vscode:prepublish']);
 			require('fs').appendFileSync('extension.js', 'built\\n');
 		`);
@@ -395,23 +400,27 @@ describe('publishToGallery against a fake Marketplace', function () {
 			main: './extension.js', activationEvents: [], repository: 'https://github.com/example/ext',
 			scripts: { 'vscode:prepublish': 'exit 1' }, dependencies: { library: '1.0.0' },
 		}));
-		fs.writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), '');
+		const lockfile = manager === 'pnpm' ? 'pnpm-lock.yaml' : 'bun.lock';
+		fs.writeFileSync(path.join(cwd, lockfile), '');
 		fs.writeFileSync(path.join(cwd, '.vscodeignore'), '');
 		const modules = path.join(cwd, 'node_modules');
-		const library = path.join(modules, '.pnpm', 'library@1.0.0', 'node_modules', 'library');
+		const library = path.join(modules, `.${manager}`, 'library@1.0.0', 'node_modules', 'library');
 		fs.mkdirSync(library, { recursive: true });
 		fs.writeFileSync(path.join(library, 'package.json'), '{"name":"library","version":"1.0.0"}');
 		fs.symlinkSync(library, path.join(modules, 'library'), 'junction');
 
 		const env = {
-			...pnpm,
+			...tools,
 			VSCE_MARKETPLACE_URL: marketplace.url,
 			VSCE_STORE: 'file',
 		};
 		marketplace.extensionExists = false;
 		marketplace.published.length = 0;
 		for (const bundled of [false, true]) {
-			const args = bundled ? ['--pnpm', '--no-dependencies', '--target', 'linux-x64'] : [];
+			if (bundled) {
+				fs.unlinkSync(path.join(cwd, lockfile));
+			}
+			const args = bundled ? [`--${manager}`, '--no-dependencies', '--target', 'linux-x64'] : [];
 			marketplace.uploading = { version: '1.0.0', targetPlatform: bundled ? 'linux-x64' : undefined };
 			await runVsce(cwd, ['publish', '--pat', 'fake-token', '--skip-license', ...args], env);
 			const upload = marketplace.uploads.at(-1)!;
@@ -421,8 +430,32 @@ describe('publishToGallery against a fake Marketplace', function () {
 			const entries = await readZip(file, name => name.startsWith('extension/'));
 			assert.strictEqual(entries.get('extension/extension.js')?.toString(), 'built\n'.repeat(bundled ? 2 : 1));
 			assert.strictEqual(entries.has('extension/node_modules/library/package.json'), !bundled);
-			assert.ok(![...entries.keys()].some(name => name.includes('.pnpm') || name.endsWith('pnpm-lock.yaml')));
+			assert.ok(![...entries.keys()].some(name => name.includes(`.${manager}`) || name.endsWith(lockfile)));
 		}
+	}
+
+	it('does not contact the Marketplace if Bun prepublish or dependency collection fails', async () => {
+		const cwd = path.join(directory, 'incomplete');
+		fs.mkdirSync(cwd);
+		const manifest = {
+			name: 'ext', publisher: 'pub', version: '1.0.0', engines: { vscode: '*' },
+			repository: 'https://github.com/example/ext', packageManager: 'bun@1.3.0',
+			scripts: { 'vscode:prepublish': 'exit 1' }, dependencies: { missing: '*' },
+		};
+		const file = path.join(cwd, 'package.json');
+		fs.writeFileSync(file, JSON.stringify(manifest));
+		const env = {
+			...fakePackageManager(cwd, 'bun', `process.exit(42);`),
+			VSCE_MARKETPLACE_URL: marketplace.url,
+			VSCE_STORE: 'file',
+		};
+		const args = ['publish', '--pat', 'fake-token', '--skip-license'];
+		await assert.rejects(runVsce(cwd, [...args, '--no-dependencies'], env), (err: { stdout: string; stderr: string }) =>
+			/bun failed with exit code 42/.test(err.stdout + err.stderr));
+		fs.writeFileSync(file, JSON.stringify({ ...manifest, scripts: {} }));
+		await assert.rejects(runVsce(cwd, args, env), (err: { stdout: string; stderr: string }) =>
+			/Missing dependency 'missing'.*bun install/.test(err.stdout + err.stderr));
+		assert.deepStrictEqual(marketplace.requests, []);
 	});
 
 	describe('updating an existing extension', () => {

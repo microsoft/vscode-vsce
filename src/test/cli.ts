@@ -3,13 +3,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 
-// Only the child CLI sees this executable; no global pnpm or network needed in CI.
-export function fakePnpm(directory: string, script: string): NodeJS.ProcessEnv {
-	const bin = path.join(directory, 'bin');
+// Only the child CLI sees this executable; no global installation or network needed.
+export function fakePackageManager(directory: string, manager: 'pnpm' | 'bun', script: string): NodeJS.ProcessEnv {
+	const bin = path.join(directory, `${manager}-bin`);
 	fs.mkdirSync(bin);
-	fs.writeFileSync(path.join(bin, 'pnpm.cjs'), script);
-	fs.writeFileSync(path.join(bin, 'pnpm'), '#!/bin/sh\nnode "$(dirname "$0")/pnpm.cjs" "$@"\n', { mode: 0o755 });
-	fs.writeFileSync(path.join(bin, 'pnpm.cmd'), '@node "%~dp0pnpm.cjs" %*\r\n');
+	fs.writeFileSync(path.join(bin, `${manager}.cjs`), script);
+	fs.writeFileSync(path.join(bin, manager), `#!/bin/sh\nnode "$(dirname "$0")/${manager}.cjs" "$@"\n`, { mode: 0o755 });
+	fs.writeFileSync(path.join(bin, `${manager}.cmd`), `@node "%~dp0${manager}.cjs" %*\r\n`);
 	return { PATH: bin + path.delimiter + process.env.PATH };
 }
 

@@ -165,6 +165,10 @@ export interface IPackageOptions {
 	 * Use pnpm for scripts and production dependencies.
 	 */
 	readonly usePnpm?: boolean;
+	/**
+	 * Use Bun for scripts, version bumps and production dependencies.
+	 */
+	readonly useBun?: boolean;
 	readonly dependencyEntryPoints?: string[];
 	readonly ignoreFile?: string;
 	readonly gitHubIssueLinking?: boolean;
@@ -426,9 +430,9 @@ export async function versionBump(options: IVersionBumpOptions): Promise<void> {
 			}
 	}
 
-
-	const tool = await getPackageManager(cwd, manifest, options, false) === 'pnpm' ? 'pnpm' : 'npm';
-	const args = ['version', options.version];
+	const manager = await getPackageManager(cwd, manifest, options, false);
+	const tool = manager === 'yarn' ? 'npm' : manager;
+	const args = tool === 'bun' ? ['pm', 'version', options.version] : ['version', options.version];
 
 	const isWindows = process.platform === 'win32';
 
@@ -1900,13 +1904,14 @@ async function collectFiles(
 	const expandedIgnore = [...parsedIgnore, ...parsedIgnore.flatMap(i => getFolderContentsPattern(i) ?? [])];
 
 	// Combine with default ignore list and split into ignore and negate list
-	const [ignore, negate] = [...defaultIgnore, ...expandedIgnore, ...notIgnored].reduce<[string[], string[]]>(
+	const manager = await getPackageManager(cwd, manifest, options, options.dependencies !== false);
+	const managerIgnore = manager === 'bun' ? ['bun.lock', 'bun.lockb', 'bunfig.toml', '.bun/**'] : [];
+	const [ignore, negate] = [...defaultIgnore, ...managerIgnore, ...expandedIgnore, ...notIgnored].reduce<[string[], string[]]>(
 		(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
 		[[], []]
 	);
 
 	const rules = createIgnoreRules(ignore, negate);
-	const manager = await getPackageManager(cwd, manifest, options, options.dependencies !== false);
 	const folders = await getDependencies(cwd, manager, options.dependencies !== false, packagedDependencies);
 	const allFiles = (
 		await collectAllFiles(folders, followSymlinks, rules.excludesDirectory)
@@ -2124,22 +2129,32 @@ function getDefaultPackageName(manifest: ManifestPackage, options: IPackageOptio
 	return `${manifest.name}-${version}.vsix`;
 }
 
-export async function prepublish(cwd: string, manifest: ManifestPackage, options: PackageManagerOptions): Promise<void> {
-	if (!manifest.scripts || !manifest.scripts['vscode:prepublish']) {
-		return;
+export async function preparePackage<T extends IVersionBumpOptions>(cwd: string, manifest: ManifestPackage, options: T): Promise<T> {
+	const resolved = await prepublish(cwd, manifest, options);
+	await versionBump(resolved);
+	return resolved;
+}
+
+async function prepublish<T extends IVersionBumpOptions>(cwd: string, manifest: ManifestPackage, options: T): Promise<T> {
+	const script = manifest.scripts?.['vscode:prepublish'];
+	if (!script && !options.version) {
+		return options;
 	}
+	const tool = await getPackageManager(cwd, manifest, options, !!script);
+	if (script) {
+		const command = `${tool} run vscode:prepublish`;
+		console.log(`Executing prepublish script '${command}'...`);
 
-	const tool = await getPackageManager(cwd, manifest, options);
-	const prepublish = `${tool} run vscode:prepublish`;
-
-	console.log(`Executing prepublish script '${prepublish}'...`);
-
-	await new Promise<void>((c, e) => {
-		// Use string command to avoid Node.js DEP0190 warning (args + shell: true is deprecated).
-		const child = cp.spawn(prepublish, { cwd, shell: true, stdio: 'inherit' });
-		child.on('exit', code => (code === 0 ? c() : e(`${tool} failed with exit code ${code}`)));
-		child.on('error', e);
-	});
+		await new Promise<void>((c, e) => {
+			// Use string command to avoid Node.js DEP0190 warning (args + shell: true is deprecated).
+			const child = cp.spawn(command, { cwd, shell: true, stdio: 'inherit' });
+			child.on('exit', code => (code === 0 ? c() : e(`${tool} failed with exit code ${code}`)));
+			child.on('error', e);
+		});
+	}
+	// Build scripts can create lockfiles. Don't switch to or from Bun mid-build,
+	// but preserve the existing post-build detection among npm, Yarn and pnpm.
+	return { ...options, useBun: tool === 'bun' };
 }
 
 async function getPackagePath(cwd: string, manifest: ManifestPackage, options: IPackageOptions = {}): Promise<string> {
@@ -2312,9 +2327,7 @@ export async function packageCommand(options: IPackageOptions = {}): Promise<any
 		loadVsceSign();
 	}
 
-	await prepublish(cwd, manifest, options);
-	await versionBump(options);
-
+	options = await preparePackage(cwd, manifest, options);
 	const { packagePath, files } = await pack(options);
 
 	if (options.signTool) {
@@ -2345,14 +2358,13 @@ export async function listFiles(options: IListFilesOptions = {}): Promise<string
 	const manifest = options.manifest ?? await readManifest(cwd);
 
 	if (options.prepublish) {
-		await prepublish(cwd, manifest, options);
+		options = await prepublish(cwd, manifest, options);
 	}
-
 	return (await collectFiles(cwd, manifest, options)).map(file => file.path);
 }
 
 // Same option names as `vsce package`, so the `vsce` options in package.json apply to both
-interface ILSOptions extends Pick<IPackageOptions, 'useYarn' | 'usePnpm' | 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'> {
+interface ILSOptions extends PackageManagerOptions, Pick<IPackageOptions, 'dependencyEntryPoints' | 'ignoreFile' | 'dependencies' | 'readmePath' | 'followSymlinks'> {
 	readonly tree?: boolean;
 }
 
