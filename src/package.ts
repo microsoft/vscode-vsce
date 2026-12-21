@@ -1827,7 +1827,7 @@ async function collectAllFiles(
 		);
 	});
 
-	return Promise.all(promises).then(util.flatten);
+	return Promise.all(promises).then(util.flatten).then((files)=> Array.from(new Set(files)));
 }
 
 interface IIgnoreRules {
