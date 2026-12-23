@@ -4452,6 +4452,13 @@ describe('ls', function () {
 		assert.deepStrictEqual(await listedFiles(), ['.customignore', 'README.md', 'package.json']);
 	});
 
+	it('should skip dependency collection when node_modules is ignored', async () => {
+		createExtension({ dependencies: { 'missing-dependency': '1.0.0' } });
+		fs.writeFileSync(path.join(cwd, '.vscodeignore'), 'node_modules/**\n');
+		assert.deepStrictEqual(await listedFiles(), ['README.md', 'package.json']);
+		await throws(() => listedFiles({ dependencies: true }));
+	});
+
 	it('should use vsce.pnpm unless a package manager is selected explicitly', async () => {
 		createExtension({ dependencies: { 'pnpm-missing': '*' }, vsce: { pnpm: true } });
 		await assert.rejects(listedFiles(), /Missing dependency 'pnpm-missing'.*pnpm install/);

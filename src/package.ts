@@ -1882,6 +1882,13 @@ function createIgnoreRules(ignore: string[], negate: string[]): IIgnoreRules {
 	};
 }
 
+/**
+ * Whether the ignore patterns exclude the whole `node_modules` folder.
+ */
+function isNodeModulesIgnored(patterns: string[]): boolean {
+	return patterns.some(pattern => /^(?:\*\*\/|\/)?node_modules(?:\/\*\*|\/)?$/.test(pattern));
+}
+
 async function collectFiles(
 	cwd: string,
 	manifest: ManifestPackage,
@@ -1903,8 +1910,10 @@ async function collectFiles(
 	// Add '/**' to possible folder names
 	const expandedIgnore = [...parsedIgnore, ...parsedIgnore.flatMap(i => getFolderContentsPattern(i) ?? [])];
 
+	const includeDependencies = options.dependencies ?? !isNodeModulesIgnored(parsedIgnore);
+
 	// Combine with default ignore list and split into ignore and negate list
-	const manager = await getPackageManager(cwd, manifest, options, options.dependencies !== false);
+	const manager = await getPackageManager(cwd, manifest, options, includeDependencies);
 	const managerIgnore = manager === 'bun' ? ['bun.lock', 'bun.lockb', 'bunfig.toml', '.bun/**'] : [];
 	const [ignore, negate] = [...defaultIgnore, ...managerIgnore, ...expandedIgnore, ...notIgnored].reduce<[string[], string[]]>(
 		(r, e) => (!/^\s*!/.test(e) ? [[...r[0], e], r[1]] : [r[0], [...r[1], e]]),
@@ -1912,7 +1921,7 @@ async function collectFiles(
 	);
 
 	const rules = createIgnoreRules(ignore, negate);
-	const folders = await getDependencies(cwd, manager, options.dependencies !== false, packagedDependencies);
+	const folders = await getDependencies(cwd, manager, includeDependencies, packagedDependencies);
 	const allFiles = (
 		await collectAllFiles(folders, followSymlinks, rules.excludesDirectory)
 	).filter(f => !/\r$/m.test(f.path));
