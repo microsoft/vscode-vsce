@@ -174,6 +174,7 @@ export interface IPackageOptions {
 	readonly gitHubIssueLinking?: boolean;
 	readonly gitLabIssueLinking?: boolean;
 	readonly dependencies?: boolean;
+	readonly prepublish?: boolean;
 
 	/**
 	 * Mark this package as a pre-release
@@ -2129,8 +2130,8 @@ function getDefaultPackageName(manifest: ManifestPackage, options: IPackageOptio
 	return `${manifest.name}-${version}.vsix`;
 }
 
-export async function preparePackage<T extends IVersionBumpOptions>(cwd: string, manifest: ManifestPackage, options: T): Promise<T> {
-	const resolved = await prepublish(cwd, manifest, options);
+export async function preparePackage<T extends IVersionBumpOptions & { readonly prepublish?: boolean }>(cwd: string, manifest: ManifestPackage, options: T): Promise<T> {
+	const resolved = options.prepublish === false ? options : await prepublish(cwd, manifest, options);
 	await versionBump(resolved);
 	return resolved;
 }
