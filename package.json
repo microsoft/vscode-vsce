@@ -23,14 +23,15 @@
 	"author": "Microsoft Corporation",
 	"license": "MIT",
 	"main": "out/api.js",
-	"typings": "dist/vsce.d.ts",
+	"typings": "out/vsce.d.ts",
 	"bin": {
 		"vsce": "vsce"
 	},
 	"scripts": {
 		"compile": "tsc",
+		"bundle": "node build/bundle.js",
 		"api": "api-extractor run --local --verbose",
-		"build": "npm run compile && npm run api",
+		"build": "npm run compile && npm run api && npm run bundle",
 		"watch:build": "npm run compile -- --watch",
 		"test": "mocha",
 		"watch:test": "npm run test -- --watch"
@@ -39,38 +40,18 @@
 		"node": ">= 22"
 	},
 	"dependencies": {
-		"@azure/identity": "^4.13.2",
-		"@napi-rs/keyring": "^1.3.0",
-		"@secretlint/core": "^14.0.1",
-		"@secretlint/secretlint-rule-no-dotenv": "^14.0.1",
-		"@secretlint/source-creator": "^14.0.1",
-		"@secretlint/types": "^14.0.1",
-		"@xmldom/xmldom": "^0.9.12",
-		"azure-devops-node-api": "^12.5.0",
-		"cockatiel": "^3.2.1",
-		"commander": "^12.1.0",
-		"hosted-git-info": "^4.1.0",
-		"jsonc-parser": "^3.3.1",
-		"marked": "^18.0.11",
-		"mime": "^1.6.0",
-		"minimatch": "^11.0.1",
-		"parse5": "^8.0.1",
-		"proper-lockfile": "^4.1.2",
-		"read": "^1.0.7",
-		"semver": "^7.8.5",
-		"tinyglobby": "^0.2.17",
-		"typed-rest-client": "^1.8.11",
-		"url-join": "^4.0.1",
-		"xml2js": "^0.5.0",
-		"yaml": "^2.9.1",
-		"yauzl": "^3.4.0",
-		"yazl": "^2.5.1"
+		"@napi-rs/keyring": "^1.3.0"
 	},
 	"optionalDependencies": {
 		"@vscode/vsce-sign": "^2.1.1"
 	},
 	"devDependencies": {
+		"@azure/identity": "^4.13.2",
 		"@microsoft/api-extractor": "^7.59.0",
+		"@secretlint/core": "^14.0.1",
+		"@secretlint/secretlint-rule-no-dotenv": "^14.0.1",
+		"@secretlint/source-creator": "^14.0.1",
+		"@secretlint/types": "^14.0.1",
 		"@types/hosted-git-info": "^3.0.5",
 		"@types/mime": "^1.3.5",
 		"@types/mocha": "^7.0.2",
@@ -83,9 +64,31 @@
 		"@types/xml2js": "^0.4.14",
 		"@types/yauzl": "^2.10.3",
 		"@types/yazl": "^2.4.6",
+		"@xmldom/xmldom": "^0.9.12",
+		"azure-devops-node-api": "^12.5.0",
+		"cockatiel": "^3.2.1",
+		"commander": "^12.1.0",
+		"esbuild": "^0.28.2",
+		"hosted-git-info": "^4.1.0",
+		"jsonc-parser": "^3.3.1",
+		"marked": "^18.0.11",
+		"mime": "^1.6.0",
+		"minimatch": "^11.0.1",
 		"mocha": "^11.8.0",
+		"oxc-minify": "^0.163.0",
+		"parse5": "^8.0.1",
+		"proper-lockfile": "^4.1.2",
+		"read": "^1.0.7",
+		"semver": "^7.8.5",
+		"tinyglobby": "^0.2.17",
 		"ts-node": "^10.9.2",
-		"typescript": "~5.9.3"
+		"typed-rest-client": "^1.8.11",
+		"typescript": "~5.9.3",
+		"url-join": "^4.0.1",
+		"xml2js": "^0.5.0",
+		"yaml": "^2.9.1",
+		"yauzl": "^3.4.0",
+		"yazl": "^2.5.1"
 	},
 	"mocha": {
 		"require": [
@@ -105,6 +108,7 @@
 		"@azure/msal-common": "16.14.0"
 	},
 	"allowScripts": {
-		"@vscode/vsce-sign": true
+		"@vscode/vsce-sign": true,
+		"esbuild": true
 	}
 }

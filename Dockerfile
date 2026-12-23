@@ -6,7 +6,7 @@ WORKDIR /opt/vsce
 COPY package.json package-lock.json ./
 RUN npm install
 COPY . .
-RUN npm run compile
+RUN npm run compile && npm run bundle
 RUN rm package-lock.json tsconfig.json
 VOLUME /workspace
 WORKDIR /workspace

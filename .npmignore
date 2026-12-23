@@ -4,6 +4,7 @@ build/
 src/
 out/test/
 out/**/*.d.ts
+!out/vsce.d.ts
 .dockerignore
 .gitignore
 Dockerfile
