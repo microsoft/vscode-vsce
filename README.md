@@ -67,6 +67,8 @@ Supported package managers:
 - `pnpm` with an isolated or hoisted `node_modules` installation
 - `bun` with an isolated or hoisted `node_modules` installation
 
+If you [bundle](https://code.visualstudio.com/api/working-with-extensions/bundling-extension) your extension or don't have a package manager, it is recommended to use the `--no-dependencies` flag, or `vsce.dependencies: false` in your `package.json`. When `dependencies` is not set, `vsce` skips dependency collection if `node_modules` is present in your ignore patterns. Use `--dependencies` (or `vsce.dependencies: true`) to force dependency collection.
+
 ### Packaging a Bun extension
 
 Run `bun install` first, then run `vsce ls`, `vsce package` or `vsce publish` from the extension directory. Select Bun with `--bun` or `"vsce": { "bun": true }`. This also works in a workspace where the Bun lockfile is in a parent directory.
@@ -112,9 +114,10 @@ Or you can also set them in the `package.json`, so that you avoid having to rety
 {
   "vsce": {
     "baseImagesUrl": "https://my.custom/base/images/url",
-    "dependencies": true,
+    "dependencies": false, // almost never true
     "yarn": false
-  }
+  },
+  "packageManager": "pnpm@11.0.0", // optional
 }
 ```
 
