@@ -121,6 +121,8 @@ module.exports = function (argv: string[]): void {
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
 		.option('--no-gitHubIssueLinking', 'Disable automatic expansion of GitHub-style issue syntax into links')
 		.option('--no-gitLabIssueLinking', 'Disable automatic expansion of GitLab-style issue syntax into links')
+		.option('--prepublish', 'Run the vscode:prepublish script before packaging', undefined)
+		.option('--no-prepublish', 'Do not run the vscode:prepublish script before packaging', undefined)
 		.option('--pre-release', 'Mark this package as a pre-release')
 		.option('--allow-star-activation', 'Allow using * in activation events')
 		.option('--allow-missing-repository', 'Allow missing a repository URL in package.json')
@@ -154,6 +156,7 @@ module.exports = function (argv: string[]): void {
 					ignoreFile,
 					gitHubIssueLinking,
 					gitLabIssueLinking,
+					prepublish,
 					dependencies,
 					preRelease,
 					allowStarActivation,
@@ -189,6 +192,7 @@ module.exports = function (argv: string[]): void {
 						ignoreFile,
 						gitHubIssueLinking,
 						gitLabIssueLinking,
+						prepublish,
 						dependencies,
 						preRelease,
 						allowStarActivation,
@@ -249,6 +253,8 @@ module.exports = function (argv: string[]): void {
 		.option('--allow-package-all-secrets', 'Allow to package all kinds of secrets')
 		.option('--allow-package-env-file', 'Allow packaging .env files')
 		.option('--ignoreFile <path>', 'Indicate alternative .vscodeignore')
+		.option('--prepublish', 'Run the vscode:prepublish script before packaging', undefined)
+		.option('--no-prepublish', 'Do not run the vscode:prepublish script before packaging', undefined)
 		.option('--pre-release', 'Mark this package as a pre-release')
 		.option('--allow-star-activation', 'Allow using * in activation events')
 		.option('--allow-missing-repository', 'Allow missing a repository URL in package.json')
@@ -289,6 +295,7 @@ module.exports = function (argv: string[]): void {
 					allowPackageAllSecrets,
 					allowPackageEnvFile,
 					ignoreFile,
+					prepublish,
 					dependencies,
 					preRelease,
 					allowStarActivation,
@@ -331,6 +338,7 @@ module.exports = function (argv: string[]): void {
 						allowPackageAllSecrets,
 						allowPackageEnvFile,
 						ignoreFile,
+						prepublish,
 						dependencies,
 						preRelease,
 						allowStarActivation,

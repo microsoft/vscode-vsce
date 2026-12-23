@@ -4400,6 +4400,49 @@ describe('@vscode/vsce-sign loading', function () {
 	});
 });
 
+describe('prepublish', function () {
+	this.timeout(60_000);
+
+	let cwd: string;
+
+	beforeEach(() => {
+		cwd = fs.mkdtempSync(path.join(tmpdir(), 'vsce-prepublish-'));
+		fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+			name: 'uuid',
+			publisher: 'joaomoreno',
+			version: '1.0.0',
+			engines: { vscode: '*' },
+			scripts: { 'vscode:prepublish': `node -e "require('fs').writeFileSync('prepublish-ran', '')"` },
+		}));
+		fs.writeFileSync(path.join(cwd, 'README.md'), '# uuid');
+	});
+
+	afterEach(() => fs.rmSync(cwd, { recursive: true, force: true }));
+
+	it('should run the prepublish script by default', async () => {
+		await createVSIX({ cwd, dependencies: false, skipLicense: true, allowMissingRepository: true });
+		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), true);
+	});
+
+	it('should skip the prepublish script with prepublish: false', async () => {
+		await createVSIX({ cwd, prepublish: false, dependencies: false, skipLicense: true, allowMissingRepository: true });
+		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), false);
+	});
+
+	it('should skip the prepublish script with --no-prepublish', async () => {
+		await runVsce(cwd, ['package', '--no-prepublish', '--no-dependencies', '--skip-license', '--allow-missing-repository']);
+		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), false);
+	});
+
+	it('should skip the prepublish script with vsce.prepublish: false', async () => {
+		const manifestPath = path.join(cwd, 'package.json');
+		const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+		fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, vsce: { prepublish: false } }));
+		await runVsce(cwd, ['package', '--no-dependencies', '--skip-license', '--allow-missing-repository']);
+		assert.strictEqual(fs.existsSync(path.join(cwd, 'prepublish-ran')), false);
+	});
+});
+
 describe('ls', function () {
 	this.timeout(60_000);
 

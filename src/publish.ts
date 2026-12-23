@@ -98,6 +98,7 @@ export interface IPublishOptions {
 	readonly allowPackageAllSecrets?: boolean;
 	readonly allowPackageEnvFile?: boolean;
 	readonly dependencies?: boolean;
+	readonly prepublish?: boolean;
 	readonly preRelease?: boolean;
 	readonly allowStarActivation?: boolean;
 	readonly allowMissingRepository?: boolean;
