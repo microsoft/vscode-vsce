@@ -14,6 +14,7 @@ import * as url from 'url';
 import { styleText } from 'util';
 import mime from 'mime';
 import * as semver from 'semver';
+import libnpmversion from 'libnpmversion';
 import urljoin from 'url-join';
 import {
 	validateExtensionName,
@@ -431,7 +432,19 @@ export async function versionBump(options: IVersionBumpOptions): Promise<void> {
 	}
 
 	const manager = await getPackageManager(cwd, manifest, options, false);
-	const tool = manager === 'yarn' ? 'npm' : manager;
+
+	if (manager !== 'bun' && manager !== 'pnpm') {
+		await libnpmversion(options.version, {
+			path: cwd,
+			message: options.commitMessage,
+			gitTagVersion: options.gitTagVersion ?? true,
+			force: false,
+			allowSameVersion: false,
+		});
+		return;
+	}
+
+	const tool = manager;
 	const args = tool === 'bun' ? ['pm', 'version', options.version] : ['version', options.version];
 
 	const isWindows = process.platform === 'win32';
@@ -445,7 +458,7 @@ export async function versionBump(options: IVersionBumpOptions): Promise<void> {
 		args.push('--no-git-tag-version');
 	}
 
-	const { stdout, stderr } = await promisify(cp.execFile)(isWindows && tool === 'npm' ? 'npm.cmd' : tool, args, { cwd, shell: isWindows /* https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 */ });
+	const { stdout, stderr } = await promisify(cp.execFile)(tool, args, { cwd, shell: isWindows /* https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 */ });
 	if (!process.env['VSCE_TESTS']) {
 		process.stdout.write(stdout);
 		process.stderr.write(stderr);
