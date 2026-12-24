@@ -99,7 +99,7 @@ const dotEnvRules = [
 async function getConfig(scanSecrets: boolean, scanDotEnv: boolean): Promise<SecretLintCoreConfig> {
 	const [{ presetRecommend, recommendedRules }, { creator: noDotenv }] = await Promise.all([
 		import("@secretlint/core/builtin"),
-		importSecretLintModule<{ creator: SecretLintRuleCreator }>("@secretlint/secretlint-rule-no-dotenv")
+		import("@secretlint/secretlint-rule-no-dotenv")
 	]);
 	const rules: SecretLintCoreConfig["rules"] = [];
 	if (scanSecrets) {
@@ -121,10 +121,6 @@ async function getConfig(scanSecrets: boolean, scanDotEnv: boolean): Promise<Sec
 	}
 
 	return { rules };
-}
-
-function importSecretLintModule<T>(packageName: string): Promise<T> {
-	return import(packageName);
 }
 
 async function mapConcurrently<T, U>(values: T[], mapper: (value: T) => Promise<U>): Promise<U[]> {
