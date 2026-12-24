@@ -24,6 +24,8 @@ async function main() {
 		format: 'cjs',
 		target: 'node22',
 		sourcemap: false,
+		minify: true,
+		legalComments: 'inline',
 		external: ['@napi-rs/keyring', '@napi-rs/keyring/*', '@vscode/vsce-sign'],
 		// The UMD build passes its own require() into a factory, which leaves
 		// dynamic relative requires that a bundle cannot resolve.
@@ -33,13 +35,12 @@ async function main() {
 		logLevel: 'info',
 	});
 
-	// Minify the shared bundle with Oxc. Oxc does not bundle modules, so esbuild
-	// still resolves and joins them; Oxc handles compression and mangling.
+	// Run Oxc minify after esbuild's minifier to compress the output again.
 	const file = path.join(outdir, 'core.js');
 	const result = minifySync('core.js', fs.readFileSync(file, 'utf8'), {
 		compress: { target: 'node22' },
 		mangle: { toplevel: true, reserved: ['exports', 'module'] },
-		codegen: { removeWhitespace: true, legalComments: 'none' },
+		codegen: { removeWhitespace: true, legalComments: 'inline' },
 		sourcemap: false,
 	});
 	if (result.errors.length > 0) {
