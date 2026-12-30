@@ -36,7 +36,7 @@ export async function search(
 		],
 	})) as VSCodePublishedExtension[];
 
-	if (stats || !json) {
+	if (!json) {
 		console.log(
 			[
 				`Search results:`,
@@ -51,15 +51,7 @@ export async function search(
 		return;
 	}
 
-	if (!results.length) {
-		console.log('No matching results');
-		return;
-	}
-
-	if (json) {
-		console.log(JSON.stringify(results, undefined, '\t'));
-		return;
-	}
+	console.log(JSON.stringify(results, undefined, '\t'));
 }
 
 function buildResultTableView(results: VSCodePublishedExtension[], stats: boolean): string[] {
